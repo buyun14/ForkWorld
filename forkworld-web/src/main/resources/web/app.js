@@ -1,0 +1,669 @@
+(() => {
+  const qs = new URLSearchParams(location.search);
+  const urlToken = qs.get('token');
+  const headers = urlToken ? { 'Authorization': 'Bearer ' + urlToken } : {};
+
+  const state = {
+    online: false,
+    branches: [],
+    tags: [],
+    snapshots: [],
+    dimensions: [],
+    refA: null,
+    refB: '',
+    dim: '',
+    mode: 'overview',
+    chunks: [], // [x, z, size, ts, status]
+    chunkMaxSize: 1,
+    minTs: 0,
+    maxTs: 1,
+    // Camera in chunk units
+    camX: 0,
+    camZ: 0,
+    pxPerChunk: 6,
+    dragging: false,
+    selecting: false,
+    dragStart: null,
+    selStart: null,
+    selEnd: null,
+    selectedChunk: null,
+    selectedRect: null,
+    tileImages: new Map(),
+    activeBranchFilter: ''
+  };
+
+  const $ = id => document.getElementById(id);
+  const canvas = $('mapCanvas');
+  const ctx = canvas.getContext('2d');
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      ...opts,
+      headers: { 'Content-Type': 'application/json', ...headers, ...(opts.headers || {}) }
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    return data;
+  }
+
+  function toast(msg, ms = 3200) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.hidden = false;
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => { el.hidden = true; }, ms);
+  }
+
+  function humanBytes(b) {
+    if (!b || b < 1024) return (b || 0) + ' B';
+    const k = b / 1024;
+    if (k < 1024) return k.toFixed(1) + ' KiB';
+    const m = k / 1024;
+    if (m < 1024) return m.toFixed(2) + ' MiB';
+    return (m / 1024).toFixed(2) + ' GiB';
+  }
+
+  function fmtTime(ms) {
+    const d = new Date(ms);
+    return d.toLocaleString('zh-CN', { hour12: false });
+  }
+
+  async function refreshAll() {
+    const st = await api('/api/status');
+    state.online = !!st.onlineServer;
+    state.branches = st.branches || [];
+    state.tags = st.tags || [];
+
+    const badge = $('modeBadge');
+    badge.textContent = state.online ? '在线服务端' : '离线模式';
+    badge.className = 'badge ' + (state.online ? 'badge-online' : 'badge-offline');
+    $('btnBackup').hidden = !state.online;
+    $('hotOpSection').hidden = !state.online;
+
+    $('topStats').innerHTML =
+      `<span>快照 <b>${st.stats.snapshotCount}</b></span>` +
+      `<span>唯一对象 <b>${st.stats.uniqueBlobs}</b></span>` +
+      `<span>原始 <b>${humanBytes(st.stats.totalRawBytes)}</b></span>` +
+      `<span>存储 <b>${humanBytes(st.stats.totalStoredBytes)}</b> (${st.compressionPercent}%)</span>` +
+      `<span>DB <b>${humanBytes(st.stats.dbFileBytes)}</b></span>`;
+
+    const snaps = await api('/api/snapshots?limit=100' +
+      (state.activeBranchFilter ? '&branch=' + encodeURIComponent(state.activeBranchFilter) : ''));
+    state.snapshots = snaps;
+
+    renderBranchesAndTags();
+    renderSelectors();
+    renderTimeline();
+
+    if (!state.refA && snaps.length > 0) {
+      state.refA = String(snaps[0].id);
+      $('selectRefA').value = state.refA;
+    }
+    if (state.refA) {
+      await loadDimensions();
+      await loadChunks();
+      await loadDiffSummary();
+    }
+  }
+
+  function renderBranchesAndTags() {
+    const bEl = $('branchList');
+    bEl.innerHTML = '';
+    const allChip = document.createElement('span');
+    allChip.className = 'badge badge-branch' + (!state.activeBranchFilter ? ' active' : '');
+    allChip.textContent = '全部';
+    allChip.onclick = () => { state.activeBranchFilter = ''; refreshAll(); };
+    bEl.appendChild(allChip);
+
+    for (const b of state.branches) {
+      const sp = document.createElement('span');
+      sp.className = 'badge badge-branch' + (state.activeBranchFilter === b.name ? ' active' : '');
+      sp.textContent = `${b.name} #${b.headSnapshotId ?? '-'}`;
+      sp.onclick = () => { state.activeBranchFilter = b.name; refreshAll(); };
+      bEl.appendChild(sp);
+    }
+
+    const tEl = $('tagList');
+    tEl.innerHTML = '';
+    for (const t of state.tags) {
+      const sp = document.createElement('span');
+      sp.className = 'badge badge-tag';
+      sp.textContent = `🏷 ${t.name} → #${t.snapshotId}`;
+      sp.title = t.note || '点击设为基准 A';
+      sp.onclick = () => {
+        state.refA = String(t.snapshotId);
+        $('selectRefA').value = state.refA;
+        renderTimeline();
+        loadChunks();
+        loadDiffSummary();
+      };
+      tEl.appendChild(sp);
+    }
+  }
+
+  function renderSelectors() {
+    const a = $('selectRefA');
+    const b = $('selectRefB');
+    const prevA = state.refA || a.value;
+    const prevB = state.refB || b.value;
+    a.innerHTML = '';
+    b.innerHTML = '<option value="">(不对比)</option>';
+    for (const s of state.snapshots) {
+      const label = `#${s.id} [${s.branch}] ${s.shortFingerprint} ${s.message ? '- ' + s.message : ''}`;
+      a.add(new Option(label, String(s.id)));
+      b.add(new Option(label, String(s.id)));
+    }
+    if (prevA) a.value = prevA;
+    if (prevB) b.value = prevB;
+  }
+
+  function renderTimeline() {
+    const list = $('snapshotList');
+    $('snapCountLabel').textContent = `${state.snapshots.length} 条`;
+    list.innerHTML = '';
+    for (const s of state.snapshots) {
+      const card = document.createElement('div');
+      const isA = String(s.id) === String(state.refA);
+      const isB = String(s.id) === String(state.refB);
+      card.className = 'snap-card' + (isA ? ' selected-a' : '') + (isB ? ' selected-b' : '');
+      const tagsHtml = (s.tags || []).map(t => `<span class="badge badge-tag">🏷 ${t}</span>`).join('');
+      const ckptHtml = s.isCheckpoint ? '<span class="badge badge-ckpt">CKPT</span>' : '';
+      card.innerHTML = `
+        <div class="snap-top">
+          <span class="snap-id">#${s.id} <span class="muted">[${s.branch}]</span> ${ckptHtml}</span>
+          <span class="snap-fp" title="SHA-256 根指纹: ${s.contentHash}">${s.shortFingerprint}</span>
+        </div>
+        <div class="snap-meta">${fmtTime(s.createdAtMillis)} · ${s.logicalHuman} · ${s.chunkCount} 区块 · ${s.modCount} Mods</div>
+        ${s.hotspotSummary ? `<div class="snap-meta">热点: ${s.hotspotSummary}</div>` : ''}
+        ${s.message ? `<div class="snap-msg">${escapeHtml(s.message)}</div>` : ''}
+        ${tagsHtml ? `<div class="snap-tags">${tagsHtml}</div>` : ''}
+        <div class="snap-tags">
+          <button class="btn btn-xs" data-act="setA">设为 A</button>
+          <button class="btn btn-xs" data-act="setB">设为 B</button>
+          <button class="btn btn-xs" data-act="tag">打标签</button>
+        </div>
+      `;
+      card.querySelector('[data-act="setA"]').onclick = (ev) => {
+        ev.stopPropagation();
+        state.refA = String(s.id);
+        $('selectRefA').value = state.refA;
+        state.tileImages.clear();
+        renderTimeline();
+        loadDimensions().then(() => { loadChunks(); loadDiffSummary(); });
+      };
+      card.querySelector('[data-act="setB"]').onclick = (ev) => {
+        ev.stopPropagation();
+        state.refB = String(s.id);
+        $('selectRefB').value = state.refB;
+        state.tileImages.clear();
+        renderTimeline();
+        loadChunks();
+        loadDiffSummary();
+      };
+      card.querySelector('[data-act="tag"]').onclick = async (ev) => {
+        ev.stopPropagation();
+        const name = prompt(`为快照 #${s.id} 添加标签名 (如 pre-update):`);
+        if (!name) return;
+        const note = prompt('标签备注 (可选):') || '';
+        await api('/api/tags', { method: 'POST', body: JSON.stringify({ name, ref: String(s.id), note }) });
+        toast('已添加标签: ' + name);
+        refreshAll();
+      };
+      list.appendChild(card);
+    }
+  }
+
+  async function loadDimensions() {
+    if (!state.refA) return;
+    const dims = await api(`/api/map/dimensions?ref=${encodeURIComponent(state.refA)}`);
+    state.dimensions = dims;
+    const sel = $('selectDim');
+    const prev = state.dim;
+    sel.innerHTML = '';
+    for (const d of dims) {
+      sel.add(new Option(`${d.dimension} (${d.chunkCount} chunks)`, d.dimension));
+    }
+    if (dims.some(d => d.dimension === prev)) {
+      state.dim = prev;
+      sel.value = prev;
+    } else if (dims.length > 0) {
+      state.dim = dims[0].dimension;
+      sel.value = state.dim;
+      centerViewOnDim(dims[0]);
+    }
+  }
+
+  function centerViewOnDim(d) {
+    if (!d) return;
+    state.camX = (d.minChunkX + d.maxChunkX) / 2;
+    state.camZ = (d.minChunkZ + d.maxChunkZ) / 2;
+    const spanX = Math.max(16, d.maxChunkX - d.minChunkX + 1);
+    const spanZ = Math.max(16, d.maxChunkZ - d.minChunkZ + 1);
+    const w = canvas.clientWidth || 800;
+    const h = canvas.clientHeight || 600;
+    state.pxPerChunk = Math.max(1, Math.min(24, Math.min(w / spanX, h / spanZ) * 0.85));
+  }
+
+  async function loadChunks() {
+    if (!state.refA || !state.dim) return;
+    $('mapLoading').hidden = false;
+    try {
+      const cmp = state.refB ? `&compare=${encodeURIComponent(state.refB)}` : '';
+      const data = await api(`/api/map/chunks?ref=${encodeURIComponent(state.refA)}&dim=${encodeURIComponent(state.dim)}${cmp}`);
+      state.chunks = data.chunks || [];
+      let maxSz = 1, minTs = Infinity, maxTs = 0;
+      for (const c of state.chunks) {
+        if (c[2] > maxSz) maxSz = c[2];
+        if (c[3] > 0 && c[3] < minTs) minTs = c[3];
+        if (c[3] > maxTs) maxTs = c[3];
+      }
+      state.chunkMaxSize = maxSz;
+      state.minTs = isFinite(minTs) ? minTs : 0;
+      state.maxTs = maxTs || 1;
+      state.tileImages.clear();
+      updateLegend();
+      draw();
+    } finally {
+      $('mapLoading').hidden = true;
+    }
+  }
+
+  async function loadDiffSummary() {
+    const el = $('diffSummary');
+    if (!state.refA || !state.refB || state.refA === state.refB) {
+      el.textContent = '选择两个不同快照查看全维度与 Mod 差异。';
+      return;
+    }
+    const d = await api(`/api/diff?a=${encodeURIComponent(state.refA)}&b=${encodeURIComponent(state.refB)}`);
+    const dims = Object.entries(d.chunkDiffsByDimension || {});
+    let txt = dims.length === 0 ? '区块无变化' : dims.map(([k, v]) => `${k}: +${v.added} ~${v.modified} -${v.deleted}`).join('\n');
+    txt += `\n文件: +${d.addedFiles.length} ~${d.modifiedFiles.length} -${d.deletedFiles.length}`;
+    if (d.envDiff && (d.envDiff.missingMods.length || d.envDiff.addedMods.length || d.envDiff.changedVersions.length)) {
+      txt += `\n⚠ Mod差异: 缺${d.envDiff.missingMods.length} 增${d.envDiff.addedMods.length} 变${d.envDiff.changedVersions.length}`;
+    }
+    el.textContent = txt;
+  }
+
+  function updateLegend() {
+    const el = $('hudLegend');
+    if (state.mode === 'diff') {
+      el.innerHTML =
+        `<span><i class="dot" style="background:#22c55e"></i>新增</span>` +
+        `<span><i class="dot" style="background:#f59e0b"></i>修改</span>` +
+        `<span><i class="dot" style="background:#ef4444"></i>删除</span>` +
+        `<span><i class="dot" style="background:#334155"></i>未变</span>`;
+    } else if (state.mode === 'heatmap') {
+      el.innerHTML =
+        `<span><i class="dot" style="background:#1e3a8a"></i>小</span>` +
+        `<span><i class="dot" style="background:#06b6d4"></i>中</span>` +
+        `<span><i class="dot" style="background:#f59e0b"></i>大</span>` +
+        `<span><i class="dot" style="background:#ef4444"></i>超大/异常</span>`;
+    } else if (state.mode === 'terrain') {
+      el.innerHTML = `<span>真实 1:1 方块俯视地形瓦片 (按需解码 NBT)</span>`;
+    } else {
+      el.innerHTML = `<span><i class="dot" style="background:#2563eb"></i>已生成区块 (${state.chunks.length})</span>`;
+    }
+  }
+
+  function resizeCanvas() {
+    const wrap = $('canvasWrap');
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.floor(wrap.clientWidth * dpr));
+    canvas.height = Math.max(1, Math.floor(wrap.clientHeight * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    draw();
+  }
+
+  function worldToScreen(cx, cz) {
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    return [w / 2 + (cx - state.camX) * state.pxPerChunk, h / 2 + (cz - state.camZ) * state.pxPerChunk];
+  }
+
+  function screenToWorld(sx, sy) {
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    return [state.camX + (sx - w / 2) / state.pxPerChunk, state.camZ + (sy - h / 2) / state.pxPerChunk];
+  }
+
+  function draw() {
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    ctx.fillStyle = '#070a10';
+    ctx.fillRect(0, 0, w, h);
+
+    const ppc = state.pxPerChunk;
+    const drawSize = Math.max(1, ppc > 3 ? ppc - 0.3 : ppc);
+
+    if (state.mode === 'terrain') {
+      drawTerrainTiles(w, h, ppc);
+    } else {
+      for (const c of state.chunks) {
+        const [sx, sy] = worldToScreen(c[0], c[1]);
+        if (sx + ppc < 0 || sy + ppc < 0 || sx > w || sy > h) continue;
+        if (state.mode === 'diff') {
+          ctx.fillStyle = c[4] === 1 ? '#22c55e' : c[4] === 2 ? '#f59e0b' : c[4] === 3 ? '#ef4444' : '#2b3648';
+        } else if (state.mode === 'heatmap') {
+          const ratio = Math.min(1, c[2] / Math.max(1, Math.min(state.chunkMaxSize, 131072)));
+          ctx.fillStyle = ratio < 0.25 ? '#1e3a8a' : ratio < 0.5 ? '#06b6d4' : ratio < 0.78 ? '#f59e0b' : '#ef4444';
+        } else {
+          ctx.fillStyle = '#2563eb';
+        }
+        ctx.fillRect(sx, sy, drawSize, drawSize);
+      }
+      // Draw subtle region grid (32x32 chunks) when zoomed reasonably
+      if (ppc >= 1.5) {
+        const [minX, minZ] = screenToWorld(0, 0);
+        const [maxX, maxZ] = screenToWorld(w, h);
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (let rx = Math.floor(minX / 32) * 32; rx <= maxX; rx += 32) {
+          const [x] = worldToScreen(rx, 0);
+          ctx.moveTo(x, 0); ctx.lineTo(x, h);
+        }
+        for (let rz = Math.floor(minZ / 32) * 32; rz <= maxZ; rz += 32) {
+          const [, y] = worldToScreen(0, rz);
+          ctx.moveTo(0, y); ctx.lineTo(w, y);
+        }
+        ctx.stroke();
+      }
+    }
+
+    // Highlight selected rectangle
+    if (state.selectedRect) {
+      const r = state.selectedRect;
+      const [sx, sy] = worldToScreen(r.x1, r.z1);
+      const rw = (r.x2 - r.x1 + 1) * ppc;
+      const rh = (r.z2 - r.z1 + 1) * ppc;
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2;
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.18)';
+      ctx.fillRect(sx, sy, rw, rh);
+      ctx.strokeRect(sx, sy, rw, rh);
+    }
+
+    // Live drag selection box
+    if (state.selecting && state.selStart && state.selEnd) {
+      const x1 = Math.min(state.selStart[0], state.selEnd[0]);
+      const z1 = Math.min(state.selStart[1], state.selEnd[1]);
+      const x2 = Math.max(state.selStart[0], state.selEnd[0]);
+      const z2 = Math.max(state.selStart[1], state.selEnd[1]);
+      const [sx, sy] = worldToScreen(x1, z1);
+      ctx.strokeStyle = '#facc15';
+      ctx.lineWidth = 2;
+      ctx.fillStyle = 'rgba(250, 204, 21, 0.18)';
+      ctx.fillRect(sx, sy, (x2 - x1 + 1) * ppc, (z2 - z1 + 1) * ppc);
+      ctx.strokeRect(sx, sy, (x2 - x1 + 1) * ppc, (z2 - z1 + 1) * ppc);
+    }
+  }
+
+  function drawTerrainTiles(w, h, ppc) {
+    if (!state.refA || !state.dim) return;
+    const [minX, minZ] = screenToWorld(0, 0);
+    const [maxX, maxZ] = screenToWorld(w, h);
+    const tMinX = Math.floor(minX / 16);
+    const tMaxX = Math.floor(maxX / 16);
+    const tMinZ = Math.floor(minZ / 16);
+    const tMaxZ = Math.floor(maxZ / 16);
+    const maxTiles = 64;
+    if ((tMaxX - tMinX + 1) * (tMaxZ - tMinZ + 1) > maxTiles) {
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '13px system-ui';
+      ctx.fillText('请放大地图（滚轮向上）以加载真实地形瓦片...', w / 2 - 140, h / 2);
+      return;
+    }
+
+    ctx.imageSmoothingEnabled = false;
+    const cmp = state.refB ? `&compare=${encodeURIComponent(state.refB)}` : '';
+    for (let tz = tMinZ; tz <= tMaxZ; tz++) {
+      for (let tx = tMinX; tx <= tMaxX; tx++) {
+        const key = `${state.refA}|${state.refB}|${state.dim}|${tx}|${tz}`;
+        let entry = state.tileImages.get(key);
+        if (!entry) {
+          const img = new Image();
+          entry = { img, loaded: false };
+          state.tileImages.set(key, entry);
+          img.onload = () => { entry.loaded = true; draw(); };
+          img.src = `/api/map/tile?ref=${encodeURIComponent(state.refA)}&dim=${encodeURIComponent(state.dim)}&tx=${tx}&tz=${tz}${cmp}` +
+            (urlToken ? `&token=${encodeURIComponent(urlToken)}` : '');
+        }
+        const [sx, sy] = worldToScreen(tx * 16, tz * 16);
+        const size = 16 * ppc;
+        if (entry.loaded) {
+          ctx.drawImage(entry.img, sx, sy, size, size);
+        } else {
+          ctx.fillStyle = '#141a24';
+          ctx.fillRect(sx, sy, size - 1, size - 1);
+        }
+      }
+    }
+  }
+
+  async function inspectSelection(rect) {
+    state.selectedRect = rect;
+    const count = (rect.x2 - rect.x1 + 1) * (rect.z2 - rect.z1 + 1);
+    $('selectionInfo').innerHTML =
+      `<div>维度: <b>${state.dim}</b></div>` +
+      `<div>区块范围: <b>(${rect.x1}, ${rect.z1}) → (${rect.x2}, ${rect.z2})</b> (${count} 个区块)</div>` +
+      `<div>方块范围: (${rect.x1 * 16}, ${rect.z1 * 16}) → (${rect.x2 * 16 + 15}, ${rect.z2 * 16 + 15})</div>`;
+
+    draw();
+    const cx = rect.x1, cz = rect.z1;
+    state.selectedChunk = { x: cx, z: cz };
+
+    // Preview single chunk (A vs B swipe if B selected)
+    $('previewSection').hidden = false;
+    $('previewLabel').textContent = `(${cx}, ${cz})`;
+    const tokQ = urlToken ? `&token=${encodeURIComponent(urlToken)}` : '';
+    $('imgA').src = `/api/map/chunk-preview?ref=${encodeURIComponent(state.refA)}&dim=${encodeURIComponent(state.dim)}&x=${cx}&z=${cz}${tokQ}`;
+    if (state.refB && state.refB !== state.refA) {
+      $('imgB').src = `/api/map/chunk-preview?ref=${encodeURIComponent(state.refB)}&dim=${encodeURIComponent(state.dim)}&x=${cx}&z=${cz}${tokQ}`;
+      $('imgB').hidden = false;
+      $('swipeSlider').hidden = false;
+      $('swipeCaption').textContent = `左: #${state.refA}  |  右: #${state.refB}`;
+    } else {
+      $('imgB').hidden = true;
+      $('swipeSlider').hidden = true;
+      $('swipeCaption').textContent = `快照 #${state.refA}`;
+    }
+
+    // History timeline
+    const hist = await api(`/api/map/chunk-history?dim=${encodeURIComponent(state.dim)}&x=${cx}&z=${cz}`);
+    const hEl = $('chunkHistoryList');
+    if (!hist.length) {
+      hEl.innerHTML = '<div class="muted">暂无变更记录</div>';
+    } else {
+      hEl.innerHTML = hist.map(h => `
+        <div class="history-item">
+          <div><b>#${h.snapshotId}</b> [${h.branch}] ${h.deleted ? '<span style="color:#ef4444">DELETED</span>' : humanBytes(h.rawSize)}</div>
+          <div class="muted">${fmtTime(h.createdAtMillis)} · ${h.hashPrefix}</div>
+          ${h.message ? `<div>${escapeHtml(h.message)}</div>` : ''}
+        </div>
+      `).join('');
+    }
+  }
+
+  function showConfirmModal(title, body, onConfirm) {
+    $('modalTitle').textContent = title;
+    $('modalBody').textContent = body;
+    $('modalBackdrop').hidden = false;
+    $('modalCancel').onclick = () => { $('modalBackdrop').hidden = true; };
+    $('modalConfirm').onclick = async () => {
+      $('modalBackdrop').hidden = true;
+      try {
+        await onConfirm();
+      } catch (e) {
+        toast('操作失败: ' + e.message, 4500);
+      }
+    };
+  }
+
+  // Event bindings
+  $('swipeSlider').oninput = (e) => {
+    $('imgB').style.clipPath = `inset(0 0 0 ${e.target.value}%)`;
+  };
+  $('selectDim').onchange = (e) => {
+    state.dim = e.target.value;
+    const d = state.dimensions.find(x => x.dimension === state.dim);
+    centerViewOnDim(d);
+    loadChunks();
+  };
+  $('selectRefA').onchange = (e) => {
+    state.refA = e.target.value;
+    state.tileImages.clear();
+    renderTimeline();
+    loadChunks();
+    loadDiffSummary();
+  };
+  $('selectRefB').onchange = (e) => {
+    state.refB = e.target.value;
+    state.tileImages.clear();
+    renderTimeline();
+    loadChunks();
+    loadDiffSummary();
+  };
+  $('viewModeGroup').onclick = (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    document.querySelectorAll('#viewModeGroup button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    state.mode = btn.dataset.mode;
+    if (state.mode === 'terrain' && state.pxPerChunk < 6) {
+      state.pxPerChunk = 12;
+    }
+    updateLegend();
+    draw();
+  };
+  $('btnResetView').onclick = () => {
+    const d = state.dimensions.find(x => x.dimension === state.dim);
+    centerViewOnDim(d);
+    draw();
+  };
+  $('btnRefresh').onclick = () => refreshAll().catch(e => toast(e.message));
+  $('btnNewBranch').onclick = async () => {
+    const name = prompt('新分支名称:');
+    if (!name) return;
+    await api('/api/branches', { method: 'POST', body: JSON.stringify({ name, from: state.refA }) });
+    toast('已创建分支 ' + name);
+    refreshAll();
+  };
+  $('btnBackup').onclick = async () => {
+    const message = prompt('快照备注 (可选):', 'web-manual') ?? '';
+    await api('/api/actions/backup', { method: 'POST', body: JSON.stringify({ message, full: false }) });
+    toast('已触发在线一致性快照，请稍候刷新。');
+    setTimeout(refreshAll, 2500);
+  };
+  $('btnVerify').onclick = async () => {
+    toast('正在校验仓库 SHA-256 完整性...');
+    const rep = await api('/api/actions/verify', { method: 'POST', body: JSON.stringify({}) });
+    toast(`校验${rep.ok ? '通过' : '失败'}: ${rep.validBlobs}/${rep.checkedBlobs} valid, corrupt=${rep.corruptBlobs}, missing=${rep.missingBlobs}`, 5000);
+  };
+  $('btnGc').onclick = async () => {
+    const g = await api('/api/actions/gc', { method: 'POST', body: JSON.stringify({}) });
+    toast(`GC 完成: 清理 ${g.deletedBlobs} 个孤立对象, 回收 ${humanBytes(g.reclaimedStoredBytes)}`, 5000);
+    refreshAll();
+  };
+  $('btnPreviewRestore').onclick = async () => {
+    if (!state.selectedRect) { toast('请先选择区块'); return; }
+    const r = state.selectedRect;
+    const pv = await api('/api/actions/chunk-restore', {
+      method: 'POST',
+      body: JSON.stringify({ ref: state.refA, dim: state.dim, x1: r.x1, z1: r.z1, x2: r.x2, z2: r.z2 })
+    });
+    showConfirmModal('确认热回滚区块至 #' + state.refA,
+      `${pv.message}\n总区块: ${pv.totalChunks} (已加载: ${pv.loadedChunks}, 未加载: ${pv.unloadedChunks})\n` +
+      `受影响玩家(将疏散至出生点): ${pv.affectedPlayers.length ? pv.affectedPlayers.join(', ') : '无'}\n` +
+      `自动保护快照: ${pv.autoBackupEnabled ? '开启' : '已关闭'}`,
+      async () => {
+        const res = await api('/api/actions/chunk-restore', { method: 'POST', body: JSON.stringify({ confirmToken: pv.token }) });
+        toast(res.message, 5000);
+        setTimeout(refreshAll, 1500);
+      });
+  };
+  $('btnPreviewReset').onclick = async () => {
+    if (!state.selectedRect) { toast('请先选择区块'); return; }
+    const r = state.selectedRect;
+    const pv = await api('/api/actions/chunk-reset', {
+      method: 'POST',
+      body: JSON.stringify({ dim: state.dim, x1: r.x1, z1: r.z1, x2: r.x2, z2: r.z2 })
+    });
+    showConfirmModal('确认删区重置（重新生成地形）',
+      `${pv.message}\n总区块: ${pv.totalChunks} (已加载: ${pv.loadedChunks}, 未加载: ${pv.unloadedChunks}, 强加载: ${pv.forceLoadedChunks})\n` +
+      `受影响玩家(将疏散至出生点): ${pv.affectedPlayers.length ? pv.affectedPlayers.join(', ') : '无'}\n` +
+      `自动保护快照: ${pv.autoBackupEnabled ? '开启' : '已关闭'}`,
+      async () => {
+        const res = await api('/api/actions/chunk-reset', { method: 'POST', body: JSON.stringify({ confirmToken: pv.token }) });
+        toast(res.message, 5000);
+      });
+  };
+
+  // Canvas interactions
+  let moved = false;
+  canvas.addEventListener('mousedown', e => {
+    moved = false;
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+    if (e.shiftKey) {
+      state.selecting = true;
+      const [wx, wz] = screenToWorld(sx, sy);
+      state.selStart = [Math.floor(wx), Math.floor(wz)];
+      state.selEnd = state.selStart;
+    } else {
+      state.dragging = true;
+      state.dragStart = [e.clientX, e.clientY, state.camX, state.camZ];
+    }
+  });
+  window.addEventListener('mousemove', e => {
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+    const [wx, wz] = screenToWorld(sx, sy);
+    const cx = Math.floor(wx), cz = Math.floor(wz);
+    if (sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height) {
+      $('hudCoords').textContent = `Chunk (${cx}, ${cz}) | Block (${cx * 16}, ${cz * 16}) | Zoom ${state.pxPerChunk.toFixed(1)}px`;
+    }
+    if (state.selecting) {
+      moved = true;
+      state.selEnd = [cx, cz];
+      draw();
+    } else if (state.dragging && state.dragStart) {
+      const dx = e.clientX - state.dragStart[0];
+      const dy = e.clientY - state.dragStart[1];
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) moved = true;
+      state.camX = state.dragStart[2] - dx / state.pxPerChunk;
+      state.camZ = state.dragStart[3] - dy / state.pxPerChunk;
+      draw();
+    }
+  });
+  window.addEventListener('mouseup', e => {
+    if (state.selecting) {
+      state.selecting = false;
+      const r = {
+        x1: Math.min(state.selStart[0], state.selEnd[0]),
+        z1: Math.min(state.selStart[1], state.selEnd[1]),
+        x2: Math.max(state.selStart[0], state.selEnd[0]),
+        z2: Math.max(state.selStart[1], state.selEnd[1])
+      };
+      inspectSelection(r);
+    } else if (state.dragging) {
+      state.dragging = false;
+      if (!moved && e.target === canvas) {
+        const rect = canvas.getBoundingClientRect();
+        const [wx, wz] = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+        const cx = Math.floor(wx), cz = Math.floor(wz);
+        inspectSelection({ x1: cx, z1: cz, x2: cx, z2: cz });
+      }
+    }
+  });
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.25 : 0.8;
+    state.pxPerChunk = Math.max(0.5, Math.min(40, state.pxPerChunk * factor));
+    draw();
+  }, { passive: false });
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  window.addEventListener('resize', resizeCanvas);
+  resizeCanvas();
+  refreshAll().catch(e => toast('初始化失败: ' + e.message, 6000));
+})();

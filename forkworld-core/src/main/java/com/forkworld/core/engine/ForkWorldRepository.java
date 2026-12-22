@@ -1,0 +1,1666 @@
+package com.forkworld.core.engine;
+
+import com.forkworld.core.anvil.AnvilRegionReader;
+import com.forkworld.core.anvil.AnvilRegionWriter;
+import com.forkworld.core.model.BackupOptions;
+import com.forkworld.core.model.BackupResult;
+import com.forkworld.core.model.BranchInfo;
+import com.forkworld.core.model.ByteArrayKey;
+import com.forkworld.core.model.ChunkDiffEntry;
+import com.forkworld.core.model.ChunkHistoryEntry;
+import com.forkworld.core.model.ChunkPayload;
+import com.forkworld.core.model.ChunkSummary;
+import com.forkworld.core.model.DiffResult;
+import com.forkworld.core.model.DimensionInfo;
+import com.forkworld.core.model.EnvironmentManifest;
+import com.forkworld.core.model.GcStats;
+import com.forkworld.core.model.PendingOp;
+import com.forkworld.core.model.RepositoryStats;
+import com.forkworld.core.model.RestoreResult;
+import com.forkworld.core.model.RetentionPolicy;
+import com.forkworld.core.model.SnapshotInfo;
+import com.forkworld.core.model.TagInfo;
+import com.forkworld.core.model.VerifyReport;
+import com.forkworld.core.scanner.DirtyHint;
+import com.forkworld.core.scanner.WorldLayoutScanner;
+import com.forkworld.core.storage.RepositoryDatabase;
+import com.forkworld.core.storage.SqliteBlobStore;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Types;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.temporal.WeekFields;
+import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.UUID;
+
+/**
+ * Core ForkWorld repository engine managing chunk-level CAS backups, branches,
+ * snapshots, lossless restores, diffs, verification, and garbage collection.
+ * Thread-safe via synchronized repository operations.
+ */
+public final class ForkWorldRepository implements AutoCloseable {
+    private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
+
+    private final RepositoryDatabase db;
+    private final SqliteBlobStore blobStore;
+
+    private record ChunkRef(ByteArrayKey hash, int origCodec, int timestamp) {
+    }
+
+    private record FileRef(ByteArrayKey hash, long fileSize, long mtimeMillis) {
+    }
+
+    private record CachedEntry(long mtimeMillis, long fileSize, byte[] mcaHeader) {
+    }
+
+    private static final class SnapshotState {
+        final Map<String, Map<Integer, ChunkRef>> chunks = new HashMap<>();
+        final Map<String, FileRef> files = new HashMap<>();
+
+        void putChunk(String regionPath, int slot, ChunkRef ref) {
+            chunks.computeIfAbsent(regionPath, k -> new HashMap<>()).put(slot, ref);
+        }
+
+        void removeChunk(String regionPath, int slot) {
+            Map<Integer, ChunkRef> m = chunks.get(regionPath);
+            if (m != null) {
+                m.remove(slot);
+                if (m.isEmpty()) {
+                    chunks.remove(regionPath);
+                }
+            }
+        }
+    }
+
+    private ForkWorldRepository(RepositoryDatabase db) {
+        this.db = db;
+        this.blobStore = new SqliteBlobStore(db);
+    }
+
+    public static ForkWorldRepository open(Path dbPath) throws IOException {
+        return new ForkWorldRepository(RepositoryDatabase.open(dbPath));
+    }
+
+    public Path dbPath() {
+        return db.dbPath();
+    }
+
+    public synchronized boolean hasAnyCommittedSnapshot(String branch) throws IOException {
+        try (PreparedStatement ps = db.connection().prepareStatement(
+                "SELECT head_snapshot FROM branches WHERE name = ?")) {
+            ps.setString(1, branch);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getObject(1) != null;
+            }
+        } catch (SQLException e) {
+            throw new IOException("Failed to inspect branch " + branch, e);
+        }
+    }
+
+    public synchronized BackupResult backup(Path worldDir, BackupOptions options, DirtyHint dirtyHint, EnvironmentManifest env)
+            throws IOException {
+        long startMs = System.currentTimeMillis();
+        Path normalizedWorld = worldDir.toAbsolutePath().normalize();
+        if (!Files.isDirectory(normalizedWorld)) {
+            throw new IOException("World directory does not exist: " + normalizedWorld);
+        }
+        DirtyHint hint = dirtyHint == null ? DirtyHint.empty() : dirtyHint;
+        EnvironmentManifest manifest = env == null ? EnvironmentManifest.unknown() : env;
+        String branch = options.branch();
+
+        Connection conn = db.connection();
+        boolean prevAutoCommit = true;
+        try {
+            Long parentId = findBranchHead(branch);
+            int distanceFromCheckpoint = parentId == null ? 0 : distanceSinceLastCheckpoint(parentId);
+            boolean isCheckpoint = (parentId == null) || (distanceFromCheckpoint + 1 >= options.checkpointInterval());
+            boolean useScanCache = !options.fullScan() && parentId != null;
+
+            SnapshotState parentState = parentId == null ? new SnapshotState() : resolveSnapshotState(parentId);
+            Map<String, CachedEntry> scanCache = useScanCache ? loadScanCache(branch) : new HashMap<>();
+
+            // Pre-load known blob hashes so we skip Zstd recompression and redundant DB lookups
+            Set<ByteArrayKey> knownBlobs = loadAllBlobHashes();
+
+            WorldLayoutScanner.ScanResult scan = WorldLayoutScanner.scan(normalizedWorld, db.dbPath());
+            long now = System.currentTimeMillis();
+            String snapUuid = UUID.randomUUID().toString();
+
+            // Counters
+            long totalMca = scan.mcaFiles().size();
+            long skippedMca = 0;
+            long readChunks = 0;
+            long changedChunks = 0;
+            long deletedChunks = 0;
+            long dedupedChunks = 0;
+            long totalReg = scan.regularFiles().size();
+            long skippedReg = 0;
+            long changedReg = 0;
+            long deletedReg = 0;
+            long rawBytesProcessed = 0;
+            long newBlobsStored = 0;
+            long newStoredBytes = 0;
+
+            List<SqliteBlobStore.EncodedBlob> newBlobs = new ArrayList<>();
+            Map<String, CachedEntry> nextScanCache = new HashMap<>();
+            // State resulting from this snapshot (used for checkpoint materialization)
+            SnapshotState currentState = new SnapshotState();
+            List<Object[]> chunkDeltaRows = new ArrayList<>(); // [regionPath, slot, deleted, hashBytes, codec, ts]
+            List<Object[]> fileDeltaRows = new ArrayList<>();  // [relPath, deleted, hashBytes, size, mtime]
+
+            // 1. Process regular files
+            Set<String> seenRegular = new HashSet<>(scan.regularFiles().size() * 2);
+            for (WorldLayoutScanner.ScannedFile sf : scan.regularFiles()) {
+                String rel = sf.relPath();
+                seenRegular.add(rel);
+
+                byte[] preCaptured = hint.preCapturedRegularFiles().get(rel);
+                FileRef parentRef = parentState.files.get(rel);
+                CachedEntry cached = scanCache.get(rel);
+
+                FileRef curRef;
+                if (preCaptured == null && useScanCache && parentRef != null && cached != null
+                        && cached.mtimeMillis() == sf.mtimeMillis() && cached.fileSize() == sf.size()) {
+                    curRef = parentRef;
+                    skippedReg++;
+                    nextScanCache.put(rel, cached);
+                } else {
+                    byte[] data = preCaptured != null ? preCaptured : Files.readAllBytes(sf.absPath());
+                    rawBytesProcessed += data.length;
+                    ByteArrayKey hash = SqliteBlobStore.sha256(data);
+                    if (knownBlobs.add(hash)) {
+                        SqliteBlobStore.EncodedBlob enc = SqliteBlobStore.encode(data, options.zstdLevel());
+                        newBlobs.add(enc);
+                        newBlobsStored++;
+                        newStoredBytes += enc.storedSize();
+                    }
+                    curRef = new FileRef(hash, data.length, sf.mtimeMillis());
+                    nextScanCache.put(rel, new CachedEntry(sf.mtimeMillis(), data.length, null));
+                }
+
+                currentState.files.put(rel, curRef);
+                boolean differs = parentRef == null || !parentRef.hash().equals(curRef.hash());
+                if (differs) {
+                    changedReg++;
+                }
+                if (isCheckpoint || differs) {
+                    fileDeltaRows.add(new Object[]{rel, 0, curRef.hash().bytes(), curRef.fileSize(), curRef.mtimeMillis()});
+                }
+            }
+            // Also include any pre-captured file that wasn't on disk yet
+            for (Map.Entry<String, byte[]> entry : hint.preCapturedRegularFiles().entrySet()) {
+                String rel = entry.getKey();
+                if (seenRegular.contains(rel)) continue;
+                seenRegular.add(rel);
+                byte[] data = entry.getValue();
+                rawBytesProcessed += data.length;
+                ByteArrayKey hash = SqliteBlobStore.sha256(data);
+                if (knownBlobs.add(hash)) {
+                    SqliteBlobStore.EncodedBlob enc = SqliteBlobStore.encode(data, options.zstdLevel());
+                    newBlobs.add(enc);
+                    newBlobsStored++;
+                    newStoredBytes += enc.storedSize();
+                }
+                FileRef parentRef = parentState.files.get(rel);
+                FileRef curRef = new FileRef(hash, data.length, now);
+                currentState.files.put(rel, curRef);
+                nextScanCache.put(rel, new CachedEntry(now, data.length, null));
+                boolean differs = parentRef == null || !parentRef.hash().equals(curRef.hash());
+                if (differs) {
+                    changedReg++;
+                }
+                if (isCheckpoint || differs) {
+                    fileDeltaRows.add(new Object[]{rel, 0, curRef.hash().bytes(), curRef.fileSize(), curRef.mtimeMillis()});
+                }
+            }
+            // Deleted regular files
+            for (String prevPath : parentState.files.keySet()) {
+                if (!seenRegular.contains(prevPath)) {
+                    deletedReg++;
+                    if (!isCheckpoint) {
+                        fileDeltaRows.add(new Object[]{prevPath, 1, null, 0L, 0L});
+                    }
+                }
+            }
+
+            // 2. Process Anvil .mca region files
+            Set<String> seenRegions = new HashSet<>(scan.mcaFiles().size() * 2);
+            for (WorldLayoutScanner.ScannedFile sf : scan.mcaFiles()) {
+                String rel = sf.relPath();
+                seenRegions.add(rel);
+
+                Map<Integer, ChunkRef> parentRegion = parentState.chunks.getOrDefault(rel, Collections.emptyMap());
+                CachedEntry cached = scanCache.get(rel);
+                BitSet mixinDirtySlots = hint.dirtyMcaSlots().get(rel);
+                boolean mixinSaysClean = !hint.fullScanRequired() && parentId != null && mixinDirtySlots == null;
+
+                boolean metadataMatches = cached != null
+                        && cached.mtimeMillis() == sf.mtimeMillis()
+                        && cached.fileSize() == sf.size()
+                        && cached.mcaHeader() != null;
+
+                // Fast skip: untouched region file
+                if (useScanCache && metadataMatches && (hint.fullScanRequired() || mixinSaysClean)) {
+                    skippedMca++;
+                    nextScanCache.put(rel, cached);
+                    if (!parentRegion.isEmpty()) {
+                        Map<Integer, ChunkRef> copied = new HashMap<>(parentRegion);
+                        currentState.chunks.put(rel, copied);
+                        if (isCheckpoint) {
+                            for (Map.Entry<Integer, ChunkRef> ce : copied.entrySet()) {
+                                ChunkRef r = ce.getValue();
+                                chunkDeltaRows.add(new Object[]{rel, ce.getKey(), 0, r.hash().bytes(), r.origCodec(), r.timestamp()});
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Read header and compute slots needing decode
+                byte[] newHeader = AnvilRegionReader.readHeader(sf.absPath());
+                BitSet presentSlots = AnvilRegionReader.getPresentSlots(newHeader);
+                BitSet slotsToRead;
+                if (useScanCache && cached != null && cached.mcaHeader() != null) {
+                    slotsToRead = AnvilRegionReader.diffHeaderSlots(cached.mcaHeader(), newHeader);
+                    if (mixinDirtySlots != null) {
+                        slotsToRead.or(mixinDirtySlots);
+                    }
+                    // Also read any slot present on disk that parent doesn't know about (safety net)
+                    for (int s = presentSlots.nextSetBit(0); s >= 0; s = presentSlots.nextSetBit(s + 1)) {
+                        if (!parentRegion.containsKey(s)) {
+                            slotsToRead.set(s);
+                        }
+                    }
+                    slotsToRead.and(presentSlots);
+                } else {
+                    slotsToRead = presentSlots;
+                }
+
+                // Check if header + dirty slots resulted in zero slot reads and same present set
+                Map<Integer, AnvilRegionReader.ChunkEntry> readMap;
+                if (slotsToRead.isEmpty()) {
+                    readMap = Collections.emptyMap();
+                } else {
+                    AnvilRegionReader.ReadResult rr = AnvilRegionReader.readChunks(sf.absPath(), slotsToRead);
+                    readMap = rr.chunks();
+                    newHeader = rr.header();
+                    presentSlots = rr.presentSlots();
+                }
+
+                nextScanCache.put(rel, new CachedEntry(sf.mtimeMillis(), sf.size(), newHeader));
+
+                // Carry forward unchanged parent chunks still present on disk
+                for (Map.Entry<Integer, ChunkRef> pe : parentRegion.entrySet()) {
+                    int slot = pe.getKey();
+                    if (!presentSlots.get(slot)) {
+                        deletedChunks++;
+                        if (!isCheckpoint) {
+                            chunkDeltaRows.add(new Object[]{rel, slot, 1, null, 0, 0});
+                        }
+                    } else if (!readMap.containsKey(slot)) {
+                        ChunkRef ref = pe.getValue();
+                        currentState.putChunk(rel, slot, ref);
+                        if (isCheckpoint) {
+                            chunkDeltaRows.add(new Object[]{rel, slot, 0, ref.hash().bytes(), ref.origCodec(), ref.timestamp()});
+                        }
+                    }
+                }
+
+                // Hash and store newly read chunks
+                for (AnvilRegionReader.ChunkEntry ce : readMap.values()) {
+                    readChunks++;
+                    rawBytesProcessed += ce.rawBytes().length;
+                    ByteArrayKey hash = SqliteBlobStore.sha256(ce.rawBytes());
+                    boolean isNewBlob = knownBlobs.add(hash);
+                    if (isNewBlob) {
+                        SqliteBlobStore.EncodedBlob enc = SqliteBlobStore.encode(ce.rawBytes(), options.zstdLevel());
+                        newBlobs.add(enc);
+                        newBlobsStored++;
+                        newStoredBytes += enc.storedSize();
+                    } else {
+                        dedupedChunks++;
+                    }
+                    ChunkRef curRef = new ChunkRef(hash, ce.origCodec(), ce.timestamp());
+                    currentState.putChunk(rel, ce.slotIndex(), curRef);
+
+                    ChunkRef prevRef = parentRegion.get(ce.slotIndex());
+                    boolean contentChanged = prevRef == null || !prevRef.hash().equals(curRef.hash())
+                            || prevRef.origCodec() != curRef.origCodec();
+                    boolean metaChanged = prevRef == null || prevRef.timestamp() != curRef.timestamp();
+                    if (contentChanged) {
+                        changedChunks++;
+                    }
+                    if (isCheckpoint || contentChanged || metaChanged) {
+                        chunkDeltaRows.add(new Object[]{rel, ce.slotIndex(), 0, curRef.hash().bytes(), curRef.origCodec(), curRef.timestamp()});
+                    }
+                }
+            }
+
+            // Deleted region files
+            for (Map.Entry<String, Map<Integer, ChunkRef>> re : parentState.chunks.entrySet()) {
+                if (!seenRegions.contains(re.getKey())) {
+                    for (int slot : re.getValue().keySet()) {
+                        deletedChunks++;
+                        if (!isCheckpoint) {
+                            chunkDeltaRows.add(new Object[]{re.getKey(), slot, 1, null, 0, 0});
+                        }
+                    }
+                }
+            }
+
+            // 3. Compute strong snapshot identity metadata
+            String contentHash = computeContentHash(currentState);
+            Map<ByteArrayKey, Integer> blobRawSizes = loadAllBlobRawSizes();
+            for (SqliteBlobStore.EncodedBlob enc : newBlobs) {
+                blobRawSizes.put(enc.hash(), enc.rawSize());
+            }
+            long logicalBytes = 0L;
+            long chunkCount = 0L;
+            for (FileRef fr : currentState.files.values()) {
+                logicalBytes += fr.fileSize();
+            }
+            for (Map<Integer, ChunkRef> m : currentState.chunks.values()) {
+                chunkCount += m.size();
+                for (ChunkRef cr : m.values()) {
+                    logicalBytes += blobRawSizes.getOrDefault(cr.hash(), 0);
+                }
+            }
+            int playerCount = 0;
+            for (String f : currentState.files.keySet()) {
+                if ((f.startsWith("players/data/") || f.startsWith("playerdata/")) && f.endsWith(".dat")) {
+                    playerCount++;
+                }
+            }
+            String hotspotSummary = computeHotspotSummary(chunkDeltaRows, isCheckpoint ? parentState : null);
+
+            // 4. Single atomic SQLite transaction to commit snapshot
+            long durationMs = System.currentTimeMillis() - startMs;
+            Map<String, Object> statsMap = new LinkedHashMap<>();
+            statsMap.put("totalMcaFiles", totalMca);
+            statsMap.put("skippedMcaFiles", skippedMca);
+            statsMap.put("readChunks", readChunks);
+            statsMap.put("changedChunks", changedChunks);
+            statsMap.put("deletedChunks", deletedChunks);
+            statsMap.put("dedupedChunks", dedupedChunks);
+            statsMap.put("totalRegularFiles", totalReg);
+            statsMap.put("skippedRegularFiles", skippedReg);
+            statsMap.put("changedRegularFiles", changedReg);
+            statsMap.put("deletedRegularFiles", deletedReg);
+            statsMap.put("rawBytesProcessed", rawBytesProcessed);
+            statsMap.put("newBlobsStored", newBlobsStored);
+            statsMap.put("newStoredBytes", newStoredBytes);
+            statsMap.put("durationMillis", durationMs);
+            String statsJson = GSON.toJson(statsMap);
+
+            long snapshotId;
+            prevAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+
+            try (PreparedStatement ps = conn.prepareStatement("""
+                    INSERT INTO snapshots(uuid, parent_id, branch, created_at, trigger_reason, message, status, is_checkpoint, stats_json, env_manifest,
+                                          content_hash, logical_bytes, chunk_count, player_count, hotspot_summary)
+                    VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, Statement.RETURN_GENERATED_KEYS)) {
+                ps.setString(1, snapUuid);
+                if (parentId == null) {
+                    ps.setNull(2, Types.INTEGER);
+                } else {
+                    ps.setLong(2, parentId);
+                }
+                ps.setString(3, branch);
+                ps.setLong(4, now);
+                ps.setString(5, options.triggerReason());
+                ps.setString(6, options.message());
+                ps.setInt(7, isCheckpoint ? 1 : 0);
+                ps.setString(8, statsJson);
+                ps.setString(9, manifest.toJson());
+                ps.setString(10, contentHash);
+                ps.setLong(11, logicalBytes);
+                ps.setLong(12, chunkCount);
+                ps.setInt(13, playerCount);
+                ps.setString(14, hotspotSummary);
+                ps.executeUpdate();
+                try (ResultSet keys = ps.getGeneratedKeys()) {
+                    if (!keys.next()) {
+                        throw new SQLException("Failed to obtain generated snapshot ID");
+                    }
+                    snapshotId = keys.getLong(1);
+                }
+            }
+
+            if (!newBlobs.isEmpty()) {
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "INSERT OR IGNORE INTO blobs(hash, raw_size, stored_size, codec, data) VALUES (?, ?, ?, ?, ?)")) {
+                    for (SqliteBlobStore.EncodedBlob enc : newBlobs) {
+                        ps.setBytes(1, enc.hash().bytes());
+                        ps.setInt(2, enc.rawSize());
+                        ps.setInt(3, enc.storedSize());
+                        ps.setInt(4, enc.codec());
+                        ps.setBytes(5, enc.payload());
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+            }
+
+            if (!chunkDeltaRows.isEmpty()) {
+                try (PreparedStatement ps = conn.prepareStatement("""
+                        INSERT INTO chunk_deltas(snapshot_id, region_path, slot_index, deleted, blob_hash, orig_codec, timestamp)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """)) {
+                    for (Object[] row : chunkDeltaRows) {
+                        ps.setLong(1, snapshotId);
+                        ps.setString(2, (String) row[0]);
+                        ps.setInt(3, (Integer) row[1]);
+                        int del = (Integer) row[2];
+                        ps.setInt(4, del);
+                        if (del == 1) {
+                            ps.setNull(5, Types.BLOB);
+                        } else {
+                            ps.setBytes(5, (byte[]) row[3]);
+                        }
+                        ps.setInt(6, (Integer) row[4]);
+                        ps.setInt(7, (Integer) row[5]);
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+            }
+
+            if (!fileDeltaRows.isEmpty()) {
+                try (PreparedStatement ps = conn.prepareStatement("""
+                        INSERT INTO file_deltas(snapshot_id, rel_path, deleted, blob_hash, file_size, mtime_millis)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """)) {
+                    for (Object[] row : fileDeltaRows) {
+                        ps.setLong(1, snapshotId);
+                        ps.setString(2, (String) row[0]);
+                        int del = (Integer) row[1];
+                        ps.setInt(3, del);
+                        if (del == 1) {
+                            ps.setNull(4, Types.BLOB);
+                        } else {
+                            ps.setBytes(4, (byte[]) row[2]);
+                        }
+                        ps.setLong(5, (Long) row[3]);
+                        ps.setLong(6, (Long) row[4]);
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+            }
+
+            // Replace scan_cache for this branch
+            try (PreparedStatement del = conn.prepareStatement("DELETE FROM scan_cache WHERE branch = ?")) {
+                del.setString(1, branch);
+                del.executeUpdate();
+            }
+            if (!nextScanCache.isEmpty()) {
+                try (PreparedStatement ins = conn.prepareStatement("""
+                        INSERT INTO scan_cache(branch, rel_path, mtime_millis, file_size, mca_header)
+                        VALUES (?, ?, ?, ?, ?)
+                        """)) {
+                    for (Map.Entry<String, CachedEntry> e : nextScanCache.entrySet()) {
+                        ins.setString(1, branch);
+                        ins.setString(2, e.getKey());
+                        ins.setLong(3, e.getValue().mtimeMillis());
+                        ins.setLong(4, e.getValue().fileSize());
+                        if (e.getValue().mcaHeader() == null) {
+                            ins.setNull(5, Types.BLOB);
+                        } else {
+                            ins.setBytes(5, e.getValue().mcaHeader());
+                        }
+                        ins.addBatch();
+                    }
+                    ins.executeBatch();
+                }
+            }
+
+            // Mark COMMITTED and advance branch head
+            try (PreparedStatement ps = conn.prepareStatement("UPDATE snapshots SET status = 'COMMITTED' WHERE id = ?")) {
+                ps.setLong(1, snapshotId);
+                ps.executeUpdate();
+            }
+            try (PreparedStatement ps = conn.prepareStatement("""
+                    INSERT INTO branches(name, head_snapshot, created_at, description)
+                    VALUES (?, ?, ?, '')
+                    ON CONFLICT(name) DO UPDATE SET head_snapshot = excluded.head_snapshot
+                    """)) {
+                ps.setString(1, branch);
+                ps.setLong(2, snapshotId);
+                ps.setLong(3, now);
+                ps.executeUpdate();
+            }
+
+            conn.commit();
+            conn.setAutoCommit(prevAutoCommit);
+            db.checkpointWal();
+
+            return new BackupResult(snapshotId, snapUuid, branch, isCheckpoint,
+                    System.currentTimeMillis() - startMs,
+                    totalMca, skippedMca, readChunks, changedChunks, deletedChunks, dedupedChunks,
+                    totalReg, skippedReg, changedReg, deletedReg,
+                    rawBytesProcessed, newBlobsStored, newStoredBytes);
+        } catch (SQLException e) {
+            try {
+                conn.rollback();
+                conn.setAutoCommit(prevAutoCommit);
+            } catch (SQLException ignored) {
+            }
+            throw new IOException("Backup transaction failed on branch " + branch, e);
+        } catch (IOException | RuntimeException e) {
+            try {
+                conn.rollback();
+                conn.setAutoCommit(prevAutoCommit);
+            } catch (SQLException ignored) {
+            }
+            throw e;
+        }
+    }
+
+    public synchronized RestoreResult restore(String snapshotRef, Path targetDir, EnvironmentManifest currentEnv)
+            throws IOException {
+        return restore(snapshotRef, targetDir, currentEnv, false);
+    }
+
+    public synchronized RestoreResult restore(String snapshotRef, Path targetDir, EnvironmentManifest currentEnv, boolean force)
+            throws IOException {
+        long start = System.currentTimeMillis();
+        SnapshotInfo info = resolveSnapshotInfo(snapshotRef);
+        Path normTarget = targetDir.toAbsolutePath().normalize();
+
+        if (Files.exists(normTarget)) {
+            try (var stream = Files.list(normTarget)) {
+                if (stream.findAny().isPresent() && !force) {
+                    throw new IOException("Target directory is not empty: " + normTarget + " (use --force to overwrite)");
+                }
+            }
+        }
+        Files.createDirectories(normTarget);
+
+        SnapshotState state = resolveSnapshotState(info.id());
+        long totalRawBytes = 0;
+
+        // 1. Restore regular files
+        for (Map.Entry<String, FileRef> e : state.files.entrySet()) {
+            byte[] data = blobStore.get(e.getValue().hash());
+            totalRawBytes += data.length;
+            Path out = normTarget.resolve(e.getKey());
+            if (out.getParent() != null) {
+                Files.createDirectories(out.getParent());
+            }
+            Files.write(out, data, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+        }
+
+        // 2. Restore .mca / .mcc region files
+        long restoredChunks = 0;
+        for (Map.Entry<String, Map<Integer, ChunkRef>> re : state.chunks.entrySet()) {
+            Path outMca = normTarget.resolve(re.getKey());
+            Map<Integer, AnvilRegionReader.ChunkEntry> entries = new HashMap<>(re.getValue().size() * 2);
+            for (Map.Entry<Integer, ChunkRef> ce : re.getValue().entrySet()) {
+                ChunkRef ref = ce.getValue();
+                byte[] raw = blobStore.get(ref.hash());
+                totalRawBytes += raw.length;
+                entries.put(ce.getKey(), new AnvilRegionReader.ChunkEntry(ce.getKey(), ref.origCodec(), ref.timestamp(), raw));
+                restoredChunks++;
+            }
+            AnvilRegionWriter.writeRegion(outMca, entries);
+        }
+
+        EnvironmentManifest.EnvironmentDiff envDiff = currentEnv == null
+                ? EnvironmentManifest.EnvironmentDiff.empty()
+                : info.envManifest().diffAgainst(currentEnv);
+
+        return new RestoreResult(info.id(), info.uuid(), normTarget,
+                restoredChunks, state.chunks.size(), state.files.size(),
+                totalRawBytes, System.currentTimeMillis() - start, envDiff);
+    }
+
+    public synchronized DiffResult diff(String refA, String refB) throws IOException {
+        SnapshotInfo infoA = resolveSnapshotInfo(refA);
+        SnapshotInfo infoB = resolveSnapshotInfo(refB);
+        SnapshotState stateA = resolveSnapshotState(infoA.id());
+        SnapshotState stateB = resolveSnapshotState(infoB.id());
+
+        Map<String, long[]> dimCounts = new TreeMap<>();
+        Set<String> allRegions = new HashSet<>(stateA.chunks.keySet());
+        allRegions.addAll(stateB.chunks.keySet());
+
+        for (String region : allRegions) {
+            String dim = WorldLayoutScanner.extractDimensionLabel(region);
+            long[] counts = dimCounts.computeIfAbsent(dim, k -> new long[3]); // [added, modified, deleted]
+            Map<Integer, ChunkRef> mapA = stateA.chunks.getOrDefault(region, Collections.emptyMap());
+            Map<Integer, ChunkRef> mapB = stateB.chunks.getOrDefault(region, Collections.emptyMap());
+            for (Map.Entry<Integer, ChunkRef> e : mapB.entrySet()) {
+                ChunkRef prev = mapA.get(e.getKey());
+                if (prev == null) {
+                    counts[0]++;
+                } else if (!prev.hash().equals(e.getValue().hash())) {
+                    counts[1]++;
+                }
+            }
+            for (Integer slot : mapA.keySet()) {
+                if (!mapB.containsKey(slot)) {
+                    counts[2]++;
+                }
+            }
+        }
+
+        Map<String, DiffResult.DimensionChunkDiff> dimDiffs = new LinkedHashMap<>();
+        for (Map.Entry<String, long[]> e : dimCounts.entrySet()) {
+            long[] c = e.getValue();
+            if (c[0] + c[1] + c[2] > 0) {
+                dimDiffs.put(e.getKey(), new DiffResult.DimensionChunkDiff(c[0], c[1], c[2]));
+            }
+        }
+
+        List<String> addedFiles = new ArrayList<>();
+        List<String> modifiedFiles = new ArrayList<>();
+        List<String> deletedFiles = new ArrayList<>();
+        Set<String> allFiles = new TreeSet<>(stateA.files.keySet());
+        allFiles.addAll(stateB.files.keySet());
+        for (String path : allFiles) {
+            FileRef a = stateA.files.get(path);
+            FileRef b = stateB.files.get(path);
+            if (a == null) {
+                addedFiles.add(path);
+            } else if (b == null) {
+                deletedFiles.add(path);
+            } else if (!a.hash().equals(b.hash())) {
+                modifiedFiles.add(path);
+            }
+        }
+
+        return new DiffResult(infoA.id(), infoB.id(), dimDiffs, addedFiles, modifiedFiles, deletedFiles,
+                infoA.envManifest().diffAgainst(infoB.envManifest()));
+    }
+
+    public synchronized BranchInfo createBranch(String name, String fromRef, String description) throws IOException {
+        if (name == null || name.isBlank()) {
+            throw new IllegalArgumentException("Branch name must not be blank");
+        }
+        Long headId = null;
+        if (fromRef != null && !fromRef.isBlank()) {
+            headId = resolveSnapshotInfo(fromRef).id();
+        }
+        long now = System.currentTimeMillis();
+        String desc = description == null ? "" : description;
+        try (PreparedStatement ps = db.connection().prepareStatement(
+                "INSERT INTO branches(name, head_snapshot, created_at, description) VALUES (?, ?, ?, ?)")) {
+            ps.setString(1, name);
+            if (headId == null) {
+                ps.setNull(2, Types.INTEGER);
+            } else {
+                ps.setLong(2, headId);
+            }
+            ps.setLong(3, now);
+            ps.setString(4, desc);
+            ps.executeUpdate();
+            return new BranchInfo(name, headId, now, desc);
+        } catch (SQLException e) {
+            throw new IOException("Failed to create branch '" + name + "': " + e.getMessage(), e);
+        }
+    }
+
+    public synchronized List<BranchInfo> listBranches() throws IOException {
+        List<BranchInfo> out = new ArrayList<>();
+        try (Statement st = db.connection().createStatement();
+             ResultSet rs = st.executeQuery("SELECT name, head_snapshot, created_at, description FROM branches ORDER BY name")) {
+            while (rs.next()) {
+                Long head = rs.getObject(2) == null ? null : rs.getLong(2);
+                out.add(new BranchInfo(rs.getString(1), head, rs.getLong(3), rs.getString(4)));
+            }
+            return out;
+        } catch (SQLException e) {
+            throw new IOException("Failed to list branches", e);
+        }
+    }
+
+    public synchronized List<SnapshotInfo> listSnapshots(String branch, int limit) throws IOException {
+        List<SnapshotInfo> out = new ArrayList<>();
+        int lim = limit <= 0 ? 100 : limit;
+        String cols = "id, uuid, parent_id, branch, created_at, trigger_reason, message, is_checkpoint, stats_json, env_manifest, content_hash, logical_bytes, chunk_count, player_count, hotspot_summary";
+        String sql = branch == null || branch.isBlank()
+                ? "SELECT " + cols + " FROM snapshots WHERE status='COMMITTED' ORDER BY id DESC LIMIT ?"
+                : "SELECT " + cols + " FROM snapshots WHERE status='COMMITTED' AND branch=? ORDER BY id DESC LIMIT ?";
+        try {
+            Map<Long, List<String>> tagsBySnap = loadTagsBySnapshot();
+            try (PreparedStatement ps = db.connection().prepareStatement(sql)) {
+                if (branch == null || branch.isBlank()) {
+                    ps.setInt(1, lim);
+                } else {
+                    ps.setString(1, branch);
+                    ps.setInt(2, lim);
+                }
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        long id = rs.getLong(1);
+                        out.add(readSnapshotInfo(rs, tagsBySnap.getOrDefault(id, List.of())));
+                    }
+                }
+            }
+            return out;
+        } catch (SQLException e) {
+            throw new IOException("Failed to list snapshots", e);
+        }
+    }
+
+    public synchronized VerifyReport verify(String optionalSnapshotRef) throws IOException {
+        if (optionalSnapshotRef == null || optionalSnapshotRef.isBlank()) {
+            return blobStore.verifyAll();
+        }
+        SnapshotInfo info = resolveSnapshotInfo(optionalSnapshotRef);
+        SnapshotState state = resolveSnapshotState(info.id());
+        Set<ByteArrayKey> hashes = new HashSet<>();
+        for (FileRef ref : state.files.values()) {
+            hashes.add(ref.hash());
+        }
+        for (Map<Integer, ChunkRef> m : state.chunks.values()) {
+            for (ChunkRef ref : m.values()) {
+                hashes.add(ref.hash());
+            }
+        }
+        return blobStore.verifyHashes(hashes);
+    }
+
+    /**
+     * Safely deletes a snapshot without breaking any child snapshots or branches.
+     * Direct children whose parent_id equals the deleted snapshot are promoted to
+     * self-contained checkpoints before the snapshot row is removed.
+     */
+    public synchronized void deleteSnapshot(String snapshotRef) throws IOException {
+        SnapshotInfo target = resolveSnapshotInfo(snapshotRef);
+        Connection conn = db.connection();
+        boolean prevAutoCommit = true;
+        try {
+            prevAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+
+            // Find direct children
+            List<Long> children = new ArrayList<>();
+            try (PreparedStatement ps = conn.prepareStatement("SELECT id FROM snapshots WHERE parent_id = ?")) {
+                ps.setLong(1, target.id());
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        children.add(rs.getLong(1));
+                    }
+                }
+            }
+
+            // Promote each child to a full checkpoint linked to target.parentId
+            for (Long childId : children) {
+                SnapshotState childState = resolveSnapshotState(childId);
+                try (PreparedStatement delC = conn.prepareStatement("DELETE FROM chunk_deltas WHERE snapshot_id = ?");
+                     PreparedStatement delF = conn.prepareStatement("DELETE FROM file_deltas WHERE snapshot_id = ?")) {
+                    delC.setLong(1, childId);
+                    delC.executeUpdate();
+                    delF.setLong(1, childId);
+                    delF.executeUpdate();
+                }
+                try (PreparedStatement insC = conn.prepareStatement("""
+                        INSERT INTO chunk_deltas(snapshot_id, region_path, slot_index, deleted, blob_hash, orig_codec, timestamp)
+                        VALUES (?, ?, ?, 0, ?, ?, ?)
+                        """)) {
+                    for (Map.Entry<String, Map<Integer, ChunkRef>> re : childState.chunks.entrySet()) {
+                        for (Map.Entry<Integer, ChunkRef> ce : re.getValue().entrySet()) {
+                            ChunkRef r = ce.getValue();
+                            insC.setLong(1, childId);
+                            insC.setString(2, re.getKey());
+                            insC.setInt(3, ce.getKey());
+                            insC.setBytes(4, r.hash().bytes());
+                            insC.setInt(5, r.origCodec());
+                            insC.setInt(6, r.timestamp());
+                            insC.addBatch();
+                        }
+                    }
+                    insC.executeBatch();
+                }
+                try (PreparedStatement insF = conn.prepareStatement("""
+                        INSERT INTO file_deltas(snapshot_id, rel_path, deleted, blob_hash, file_size, mtime_millis)
+                        VALUES (?, ?, 0, ?, ?, ?)
+                        """)) {
+                    for (Map.Entry<String, FileRef> fe : childState.files.entrySet()) {
+                        FileRef r = fe.getValue();
+                        insF.setLong(1, childId);
+                        insF.setString(2, fe.getKey());
+                        insF.setBytes(3, r.hash().bytes());
+                        insF.setLong(4, r.fileSize());
+                        insF.setLong(5, r.mtimeMillis());
+                        insF.addBatch();
+                    }
+                    insF.executeBatch();
+                }
+                try (PreparedStatement upd = conn.prepareStatement(
+                        "UPDATE snapshots SET parent_id = ?, is_checkpoint = 1 WHERE id = ?")) {
+                    if (target.parentId() == null) {
+                        upd.setNull(1, Types.INTEGER);
+                    } else {
+                        upd.setLong(1, target.parentId());
+                    }
+                    upd.setLong(2, childId);
+                    upd.executeUpdate();
+                }
+            }
+
+            // Re-point any branch whose head was target
+            try (PreparedStatement updBranch = conn.prepareStatement(
+                    "UPDATE branches SET head_snapshot = ? WHERE head_snapshot = ?")) {
+                if (target.parentId() == null) {
+                    updBranch.setNull(1, Types.INTEGER);
+                } else {
+                    updBranch.setLong(1, target.parentId());
+                }
+                updBranch.setLong(2, target.id());
+                updBranch.executeUpdate();
+            }
+
+            // Invalidate scan_cache for target's branch so next backup re-validates accurately
+            try (PreparedStatement delCache = conn.prepareStatement("DELETE FROM scan_cache WHERE branch = ?")) {
+                delCache.setString(1, target.branch());
+                delCache.executeUpdate();
+            }
+
+            // Delete target snapshot (cascades its deltas)
+            try (PreparedStatement delSnap = conn.prepareStatement("DELETE FROM snapshots WHERE id = ?")) {
+                delSnap.setLong(1, target.id());
+                delSnap.executeUpdate();
+            }
+
+            conn.commit();
+            conn.setAutoCommit(prevAutoCommit);
+        } catch (SQLException e) {
+            try {
+                conn.rollback();
+                conn.setAutoCommit(prevAutoCommit);
+            } catch (SQLException ignored) {
+            }
+            throw new IOException("Failed to delete snapshot " + snapshotRef, e);
+        }
+    }
+
+    public synchronized GcStats gc(boolean vacuum) throws IOException {
+        Set<ByteArrayKey> reachable = new HashSet<>();
+        try (Statement st = db.connection().createStatement()) {
+            try (ResultSet rs = st.executeQuery("SELECT DISTINCT blob_hash FROM chunk_deltas WHERE blob_hash IS NOT NULL")) {
+                while (rs.next()) {
+                    reachable.add(new ByteArrayKey(rs.getBytes(1)));
+                }
+            }
+            try (ResultSet rs = st.executeQuery("SELECT DISTINCT blob_hash FROM file_deltas WHERE blob_hash IS NOT NULL")) {
+                while (rs.next()) {
+                    reachable.add(new ByteArrayKey(rs.getBytes(1)));
+                }
+            }
+        } catch (SQLException e) {
+            throw new IOException("Failed to collect reachable blob hashes for GC", e);
+        }
+        return blobStore.deleteUnreferenced(reachable, vacuum);
+    }
+
+    public synchronized int pruneBranch(String branch, int keepLatest) throws IOException {
+        if (keepLatest <= 0) return 0;
+        List<SnapshotInfo> list = listSnapshots(branch, 10000);
+        if (list.size() <= keepLatest) {
+            return 0;
+        }
+        int deleted = 0;
+        // Delete oldest first
+        for (int i = list.size() - 1; i >= keepLatest; i--) {
+            deleteSnapshot(String.valueOf(list.get(i).id()));
+            deleted++;
+        }
+        return deleted;
+    }
+
+    public synchronized RepositoryStats stats() throws IOException {
+        try (Statement st = db.connection().createStatement()) {
+            long snapCount = queryLong(st, "SELECT COUNT(*) FROM snapshots WHERE status='COMMITTED'");
+            long branchCount = queryLong(st, "SELECT COUNT(*) FROM branches");
+            long uniqueBlobs = 0, rawBytes = 0, storedBytes = 0;
+            try (ResultSet rs = st.executeQuery("SELECT COUNT(*), COALESCE(SUM(raw_size),0), COALESCE(SUM(stored_size),0) FROM blobs")) {
+                if (rs.next()) {
+                    uniqueBlobs = rs.getLong(1);
+                    rawBytes = rs.getLong(2);
+                    storedBytes = rs.getLong(3);
+                }
+            }
+            Map<String, Long> dimChunks = new TreeMap<>();
+            try (ResultSet rs = st.executeQuery("SELECT id FROM snapshots WHERE status='COMMITTED' ORDER BY id DESC LIMIT 1")) {
+                if (rs.next()) {
+                    SnapshotState latest = resolveSnapshotState(rs.getLong(1));
+                    for (Map.Entry<String, Map<Integer, ChunkRef>> e : latest.chunks.entrySet()) {
+                        String dim = WorldLayoutScanner.extractDimensionLabel(e.getKey());
+                        dimChunks.merge(dim, (long) e.getValue().size(), Long::sum);
+                    }
+                }
+            }
+            return new RepositoryStats(snapCount, branchCount, uniqueBlobs, rawBytes, storedBytes,
+                    db.dbFileBytes(), db.walFileBytes(), dimChunks);
+        } catch (SQLException e) {
+            throw new IOException("Failed to compute repository stats", e);
+        }
+    }
+
+    public synchronized SnapshotInfo resolveSnapshotInfo(String ref) throws IOException {
+        if (ref == null || ref.isBlank()) {
+            throw new IllegalArgumentException("Snapshot reference must not be blank");
+        }
+        String trimmed = ref.trim();
+        String cols = "id, uuid, parent_id, branch, created_at, trigger_reason, message, is_checkpoint, stats_json, env_manifest, content_hash, logical_bytes, chunk_count, player_count, hotspot_summary";
+        try {
+            Map<Long, List<String>> tagsBySnap = loadTagsBySnapshot();
+            // 1. Numeric ID
+            if (trimmed.matches("\\d+")) {
+                long id = Long.parseLong(trimmed);
+                try (PreparedStatement ps = db.connection().prepareStatement(
+                        "SELECT " + cols + " FROM snapshots WHERE id=? AND status='COMMITTED'")) {
+                    ps.setLong(1, id);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) return readSnapshotInfo(rs, tagsBySnap.getOrDefault(id, List.of()));
+                    }
+                }
+            }
+            // 2. Tag name
+            try (PreparedStatement ps = db.connection().prepareStatement(
+                    "SELECT s." + cols.replace(", ", ", s.") + " FROM tags t JOIN snapshots s ON s.id = t.snapshot_id WHERE t.name=? AND s.status='COMMITTED'")) {
+                ps.setString(1, trimmed);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        long id = rs.getLong(1);
+                        return readSnapshotInfo(rs, tagsBySnap.getOrDefault(id, List.of()));
+                    }
+                }
+            }
+            // 3. Branch head
+            Long branchHead = findBranchHead(trimmed);
+            if (branchHead != null) {
+                try (PreparedStatement ps = db.connection().prepareStatement(
+                        "SELECT " + cols + " FROM snapshots WHERE id=? AND status='COMMITTED'")) {
+                    ps.setLong(1, branchHead);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next()) return readSnapshotInfo(rs, tagsBySnap.getOrDefault(branchHead, List.of()));
+                    }
+                }
+            }
+            // 4. UUID or content_hash prefix
+            try (PreparedStatement ps = db.connection().prepareStatement(
+                    "SELECT " + cols + " FROM snapshots WHERE (uuid LIKE ? OR content_hash LIKE ?) AND status='COMMITTED' ORDER BY id DESC LIMIT 2")) {
+                ps.setString(1, trimmed + "%");
+                ps.setString(2, trimmed.toLowerCase(Locale.ROOT) + "%");
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        long id = rs.getLong(1);
+                        SnapshotInfo first = readSnapshotInfo(rs, tagsBySnap.getOrDefault(id, List.of()));
+                        if (rs.next()) {
+                            throw new IOException("Ambiguous snapshot prefix: " + trimmed);
+                        }
+                        return first;
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            throw new IOException("Failed to resolve snapshot reference '" + ref + "'", e);
+        }
+        throw new IOException("Snapshot not found: " + ref);
+    }
+
+    // ==================== Tags ====================
+
+    public synchronized TagInfo createTag(String tagName, String snapshotRef, String note) throws IOException {
+        if (tagName == null || tagName.isBlank()) {
+            throw new IllegalArgumentException("Tag name must not be blank");
+        }
+        SnapshotInfo snap = resolveSnapshotInfo(snapshotRef);
+        long now = System.currentTimeMillis();
+        String safeNote = note == null ? "" : note;
+        try (PreparedStatement ps = db.connection().prepareStatement("""
+                INSERT INTO tags(name, snapshot_id, created_at, note) VALUES (?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET snapshot_id=excluded.snapshot_id, created_at=excluded.created_at, note=excluded.note
+                """)) {
+            ps.setString(1, tagName.trim());
+            ps.setLong(2, snap.id());
+            ps.setLong(3, now);
+            ps.setString(4, safeNote);
+            ps.executeUpdate();
+            return new TagInfo(tagName.trim(), snap.id(), now, safeNote);
+        } catch (SQLException e) {
+            throw new IOException("Failed to create tag '" + tagName + "'", e);
+        }
+    }
+
+    public synchronized boolean deleteTag(String tagName) throws IOException {
+        try (PreparedStatement ps = db.connection().prepareStatement("DELETE FROM tags WHERE name = ?")) {
+            ps.setString(1, tagName.trim());
+            return ps.executeUpdate() > 0;
+        } catch (SQLException e) {
+            throw new IOException("Failed to delete tag '" + tagName + "'", e);
+        }
+    }
+
+    public synchronized List<TagInfo> listTags() throws IOException {
+        List<TagInfo> out = new ArrayList<>();
+        try (Statement st = db.connection().createStatement();
+             ResultSet rs = st.executeQuery("SELECT name, snapshot_id, created_at, note FROM tags ORDER BY created_at DESC")) {
+            while (rs.next()) {
+                out.add(new TagInfo(rs.getString(1), rs.getLong(2), rs.getLong(3), rs.getString(4)));
+            }
+            return out;
+        } catch (SQLException e) {
+            throw new IOException("Failed to list tags", e);
+        }
+    }
+
+    // ==================== GFS Retention Policy ====================
+
+    public synchronized int pruneWithPolicy(String branch, RetentionPolicy policy) throws IOException {
+        if (policy == null || policy.isUnlimited()) {
+            return 0;
+        }
+        List<SnapshotInfo> snaps = listSnapshots(branch, 10000);
+        if (snaps.isEmpty()) {
+            return 0;
+        }
+        Set<Long> keep = new HashSet<>();
+        // Always keep branch head (snaps.get(0) is newest) and tagged snapshots
+        keep.add(snaps.get(0).id());
+        for (SnapshotInfo s : snaps) {
+            if (!s.tags().isEmpty()) {
+                keep.add(s.id());
+            }
+        }
+        // Keep N latest
+        for (int i = 0; i < Math.min(policy.keepLatest(), snaps.size()); i++) {
+            keep.add(snaps.get(i).id());
+        }
+        // Time-bucket retention (PBS / PrimeBackup style)
+        Set<String> hourlyBuckets = new HashSet<>();
+        Set<String> dailyBuckets = new HashSet<>();
+        Set<String> weeklyBuckets = new HashSet<>();
+        WeekFields wf = WeekFields.ISO;
+        for (SnapshotInfo s : snaps) {
+            ZonedDateTime dt = Instant.ofEpochMilli(s.createdAtMillis()).atZone(ZoneOffset.UTC);
+            String hourKey = dt.getYear() + "-" + dt.getDayOfYear() + "-" + dt.getHour();
+            String dayKey = dt.getYear() + "-" + dt.getDayOfYear();
+            String weekKey = dt.get(wf.weekBasedYear()) + "-W" + dt.get(wf.weekOfWeekBasedYear());
+            if (hourlyBuckets.size() < policy.keepHourly() && hourlyBuckets.add(hourKey)) {
+                keep.add(s.id());
+            }
+            if (dailyBuckets.size() < policy.keepDaily() && dailyBuckets.add(dayKey)) {
+                keep.add(s.id());
+            }
+            if (weeklyBuckets.size() < policy.keepWeekly() && weeklyBuckets.add(weekKey)) {
+                keep.add(s.id());
+            }
+        }
+        int deleted = 0;
+        for (int i = snaps.size() - 1; i >= 0; i--) {
+            SnapshotInfo s = snaps.get(i);
+            if (!keep.contains(s.id())) {
+                deleteSnapshot(String.valueOf(s.id()));
+                deleted++;
+            }
+        }
+        return deleted;
+    }
+
+    // ==================== Chunk Inspection, Diff & Extraction APIs ====================
+
+    public synchronized List<DimensionInfo> listDimensions(String snapshotRef) throws IOException {
+        SnapshotInfo info = resolveSnapshotInfo(snapshotRef);
+        SnapshotState state = resolveSnapshotState(info.id());
+        Map<ByteArrayKey, Integer> rawSizes = loadAllBlobRawSizes();
+
+        Map<String, long[]> agg = new TreeMap<>(); // [count, rawBytes, minX, maxX, minZ, maxZ]
+        for (Map.Entry<String, Map<Integer, ChunkRef>> re : state.chunks.entrySet()) {
+            String regionPath = re.getKey();
+            if (!"region".equals(WorldLayoutScanner.extractRegionType(regionPath))) {
+                continue;
+            }
+            String dim = WorldLayoutScanner.extractDimensionLabel(regionPath);
+            AnvilRegionReader.RegionCoords rc = AnvilRegionReader.parseRegionCoords(Path.of(regionPath));
+            long[] a = agg.computeIfAbsent(dim, k -> new long[]{0, 0, Long.MAX_VALUE, Long.MIN_VALUE, Long.MAX_VALUE, Long.MIN_VALUE});
+            for (Map.Entry<Integer, ChunkRef> ce : re.getValue().entrySet()) {
+                int slot = ce.getKey();
+                int cx = rc.chunkX(slot);
+                int cz = rc.chunkZ(slot);
+                a[0]++;
+                a[1] += rawSizes.getOrDefault(ce.getValue().hash(), 0);
+                if (cx < a[2]) a[2] = cx;
+                if (cx > a[3]) a[3] = cx;
+                if (cz < a[4]) a[4] = cz;
+                if (cz > a[5]) a[5] = cz;
+            }
+        }
+        List<DimensionInfo> out = new ArrayList<>();
+        for (Map.Entry<String, long[]> e : agg.entrySet()) {
+            long[] a = e.getValue();
+            out.add(new DimensionInfo(e.getKey(), a[0], a[1], (int) a[2], (int) a[3], (int) a[4], (int) a[5]));
+        }
+        return out;
+    }
+
+    public synchronized List<ChunkSummary> listRegionChunks(String snapshotRef, String dimension) throws IOException {
+        SnapshotInfo info = resolveSnapshotInfo(snapshotRef);
+        SnapshotState state = resolveSnapshotState(info.id());
+        Map<ByteArrayKey, Integer> rawSizes = loadAllBlobRawSizes();
+
+        List<ChunkSummary> out = new ArrayList<>();
+        for (Map.Entry<String, Map<Integer, ChunkRef>> re : state.chunks.entrySet()) {
+            String regionPath = re.getKey();
+            if (!dimension.equals(WorldLayoutScanner.extractDimensionLabel(regionPath))
+                    || !"region".equals(WorldLayoutScanner.extractRegionType(regionPath))) {
+                continue;
+            }
+            AnvilRegionReader.RegionCoords rc = AnvilRegionReader.parseRegionCoords(Path.of(regionPath));
+            for (Map.Entry<Integer, ChunkRef> ce : re.getValue().entrySet()) {
+                ChunkRef cr = ce.getValue();
+                int cx = rc.chunkX(ce.getKey());
+                int cz = rc.chunkZ(ce.getKey());
+                out.add(new ChunkSummary(cx, cz, rawSizes.getOrDefault(cr.hash(), 0), cr.timestamp(), cr.hash().toString()));
+            }
+        }
+        return out;
+    }
+
+    public synchronized List<ChunkDiffEntry> diffDimensionChunks(String refA, String refB, String dimension) throws IOException {
+        SnapshotInfo infoA = resolveSnapshotInfo(refA);
+        SnapshotInfo infoB = resolveSnapshotInfo(refB);
+        SnapshotState stateA = resolveSnapshotState(infoA.id());
+        SnapshotState stateB = resolveSnapshotState(infoB.id());
+        Map<ByteArrayKey, Integer> rawSizes = loadAllBlobRawSizes();
+
+        Set<String> regions = new HashSet<>();
+        for (String r : stateA.chunks.keySet()) {
+            if (dimension.equals(WorldLayoutScanner.extractDimensionLabel(r))
+                    && "region".equals(WorldLayoutScanner.extractRegionType(r))) {
+                regions.add(r);
+            }
+        }
+        for (String r : stateB.chunks.keySet()) {
+            if (dimension.equals(WorldLayoutScanner.extractDimensionLabel(r))
+                    && "region".equals(WorldLayoutScanner.extractRegionType(r))) {
+                regions.add(r);
+            }
+        }
+
+        List<ChunkDiffEntry> out = new ArrayList<>();
+        for (String regionPath : regions) {
+            AnvilRegionReader.RegionCoords rc = AnvilRegionReader.parseRegionCoords(Path.of(regionPath));
+            Map<Integer, ChunkRef> mA = stateA.chunks.getOrDefault(regionPath, Collections.emptyMap());
+            Map<Integer, ChunkRef> mB = stateB.chunks.getOrDefault(regionPath, Collections.emptyMap());
+            Set<Integer> slots = new HashSet<>(mA.keySet());
+            slots.addAll(mB.keySet());
+            for (int slot : slots) {
+                ChunkRef a = mA.get(slot);
+                ChunkRef b = mB.get(slot);
+                int cx = rc.chunkX(slot);
+                int cz = rc.chunkZ(slot);
+                if (a == null && b != null) {
+                    out.add(new ChunkDiffEntry(cx, cz, ChunkDiffEntry.DiffStatus.ADDED,
+                            0, rawSizes.getOrDefault(b.hash(), 0), 0, b.timestamp()));
+                } else if (a != null && b == null) {
+                    out.add(new ChunkDiffEntry(cx, cz, ChunkDiffEntry.DiffStatus.DELETED,
+                            rawSizes.getOrDefault(a.hash(), 0), 0, a.timestamp(), 0));
+                } else if (a != null && b != null) {
+                    ChunkDiffEntry.DiffStatus st = a.hash().equals(b.hash())
+                            ? ChunkDiffEntry.DiffStatus.UNCHANGED
+                            : ChunkDiffEntry.DiffStatus.MODIFIED;
+                    out.add(new ChunkDiffEntry(cx, cz, st,
+                            rawSizes.getOrDefault(a.hash(), 0), rawSizes.getOrDefault(b.hash(), 0),
+                            a.timestamp(), b.timestamp()));
+                }
+            }
+        }
+        return out;
+    }
+
+    public synchronized List<ChunkHistoryEntry> getChunkHistory(String dimension, int chunkX, int chunkZ, int limit)
+            throws IOException {
+        String mc263Path = WorldLayoutScanner.formatMc263RegionPath(dimension, "region", chunkX, chunkZ);
+        int slot = AnvilRegionReader.slotIndex(chunkX, chunkZ);
+        int lim = limit <= 0 ? 50 : limit;
+        List<ChunkHistoryEntry> out = new ArrayList<>();
+        String sql = """
+                SELECT s.id, s.branch, s.created_at, s.message, cd.deleted, cd.blob_hash, COALESCE(b.raw_size, 0), cd.timestamp
+                FROM chunk_deltas cd
+                JOIN snapshots s ON s.id = cd.snapshot_id
+                LEFT JOIN blobs b ON b.hash = cd.blob_hash
+                WHERE cd.region_path = ? AND cd.slot_index = ? AND s.status = 'COMMITTED'
+                ORDER BY s.id DESC
+                LIMIT ?
+                """;
+        try (PreparedStatement ps = db.connection().prepareStatement(sql)) {
+            ps.setString(1, mc263Path);
+            ps.setInt(2, slot);
+            ps.setInt(3, lim);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    byte[] h = rs.getBytes(6);
+                    String hp = h == null ? "" : new ByteArrayKey(h).toString();
+                    out.add(new ChunkHistoryEntry(rs.getLong(1), rs.getString(2), rs.getLong(3), rs.getString(4),
+                            rs.getInt(5) == 1, hp, rs.getInt(7), rs.getInt(8)));
+                }
+            }
+            return out;
+        } catch (SQLException e) {
+            throw new IOException("Failed to query chunk history for " + dimension + " (" + chunkX + "," + chunkZ + ")", e);
+        }
+    }
+
+    public synchronized Optional<ChunkPayload> readChunkRawBytes(
+            String snapshotRef, String regionType, String dimension, int chunkX, int chunkZ) throws IOException {
+        SnapshotInfo info = resolveSnapshotInfo(snapshotRef);
+        SnapshotState state = resolveSnapshotState(info.id());
+        int slot = AnvilRegionReader.slotIndex(chunkX, chunkZ);
+
+        // Try MC 26.3 path first, fallback to scanning matching dimension+type
+        String primaryPath = WorldLayoutScanner.formatMc263RegionPath(dimension, regionType, chunkX, chunkZ);
+        Map<Integer, ChunkRef> map = state.chunks.get(primaryPath);
+        String foundPath = primaryPath;
+        if (map == null || !map.containsKey(slot)) {
+            for (Map.Entry<String, Map<Integer, ChunkRef>> re : state.chunks.entrySet()) {
+                String p = re.getKey();
+                if (!dimension.equals(WorldLayoutScanner.extractDimensionLabel(p))
+                        || !regionType.equals(WorldLayoutScanner.extractRegionType(p))) {
+                    continue;
+                }
+                AnvilRegionReader.RegionCoords rc = AnvilRegionReader.parseRegionCoords(Path.of(p));
+                if (rc.regionX() == (chunkX >> 5) && rc.regionZ() == (chunkZ >> 5) && re.getValue().containsKey(slot)) {
+                    map = re.getValue();
+                    foundPath = p;
+                    break;
+                }
+            }
+        }
+        if (map == null || !map.containsKey(slot)) {
+            return Optional.empty();
+        }
+        ChunkRef cr = map.get(slot);
+        byte[] raw = blobStore.get(cr.hash());
+        return Optional.of(new ChunkPayload(raw, cr.origCodec(), cr.timestamp(), foundPath, slot));
+    }
+
+    /**
+     * Batch-loads raw uncompressed chunk NBTs for a 16x16 chunk tile (fast map tile rendering).
+     */
+    public synchronized Map<Long, byte[]> readTileChunkNbts(
+            String snapshotRef, String dimension, int tileX, int tileZ) throws IOException {
+        SnapshotInfo info = resolveSnapshotInfo(snapshotRef);
+        SnapshotState state = resolveSnapshotState(info.id());
+        int minCx = tileX * 16;
+        int maxCx = minCx + 15;
+        int minCz = tileZ * 16;
+        int maxCz = minCz + 15;
+        Map<Long, byte[]> out = new HashMap<>();
+
+        for (Map.Entry<String, Map<Integer, ChunkRef>> re : state.chunks.entrySet()) {
+            String p = re.getKey();
+            if (!dimension.equals(WorldLayoutScanner.extractDimensionLabel(p))
+                    || !"region".equals(WorldLayoutScanner.extractRegionType(p))) {
+                continue;
+            }
+            AnvilRegionReader.RegionCoords rc = AnvilRegionReader.parseRegionCoords(Path.of(p));
+            int rMinCx = rc.regionX() << 5;
+            int rMaxCx = rMinCx + 31;
+            int rMinCz = rc.regionZ() << 5;
+            int rMaxCz = rMinCz + 31;
+            if (rMaxCx < minCx || rMinCx > maxCx || rMaxCz < minCz || rMinCz > maxCz) {
+                continue;
+            }
+            for (Map.Entry<Integer, ChunkRef> ce : re.getValue().entrySet()) {
+                int cx = rc.chunkX(ce.getKey());
+                int cz = rc.chunkZ(ce.getKey());
+                if (cx >= minCx && cx <= maxCx && cz >= minCz && cz <= maxCz) {
+                    long key = ((long) cx << 32) | (cz & 0xFFFFFFFFL);
+                    out.put(key, blobStore.get(ce.getValue().hash()));
+                }
+            }
+        }
+        return out;
+    }
+
+    // ==================== Pending Hot Ops Queue ====================
+
+    public synchronized long addPendingOp(String opType, String dimension, int chunkX, int chunkZ, String snapshotRef)
+            throws IOException {
+        try (PreparedStatement ps = db.connection().prepareStatement("""
+                INSERT INTO pending_ops(op_type, dimension, chunk_x, chunk_z, snapshot_ref, created_at, status)
+                VALUES (?, ?, ?, ?, ?, ?, 'PENDING')
+                """, Statement.RETURN_GENERATED_KEYS)) {
+            ps.setString(1, opType);
+            ps.setString(2, dimension);
+            ps.setInt(3, chunkX);
+            ps.setInt(4, chunkZ);
+            if (snapshotRef == null) ps.setNull(5, Types.VARCHAR);
+            else ps.setString(5, snapshotRef);
+            ps.setLong(6, System.currentTimeMillis());
+            ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                return keys.next() ? keys.getLong(1) : -1L;
+            }
+        } catch (SQLException e) {
+            throw new IOException("Failed to enqueue pending op", e);
+        }
+    }
+
+    public synchronized List<PendingOp> listPendingOps() throws IOException {
+        List<PendingOp> out = new ArrayList<>();
+        try (Statement st = db.connection().createStatement();
+             ResultSet rs = st.executeQuery("""
+                     SELECT id, op_type, dimension, chunk_x, chunk_z, snapshot_ref, created_at, status
+                     FROM pending_ops WHERE status = 'PENDING' ORDER BY id ASC
+                     """)) {
+            while (rs.next()) {
+                out.add(new PendingOp(rs.getLong(1), rs.getString(2), rs.getString(3),
+                        rs.getInt(4), rs.getInt(5), rs.getString(6), rs.getLong(7), rs.getString(8)));
+            }
+            return out;
+        } catch (SQLException e) {
+            throw new IOException("Failed to list pending ops", e);
+        }
+    }
+
+    public synchronized void markPendingOpDone(long opId, String status) throws IOException {
+        try (PreparedStatement ps = db.connection().prepareStatement("UPDATE pending_ops SET status = ? WHERE id = ?")) {
+            ps.setString(1, status);
+            ps.setLong(2, opId);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new IOException("Failed to update pending op #" + opId, e);
+        }
+    }
+
+    private SnapshotState resolveSnapshotState(long snapshotId) throws IOException {
+        try {
+            return resolveSnapshotStateSql(snapshotId);
+        } catch (SQLException e) {
+            throw new IOException("Failed to resolve snapshot state #" + snapshotId, e);
+        }
+    }
+
+    private SnapshotState resolveSnapshotStateSql(long snapshotId) throws SQLException {
+        // Walk back to the nearest checkpoint (inclusive)
+        List<Long> chain = new ArrayList<>();
+        Long cur = snapshotId;
+        while (cur != null) {
+            chain.add(cur);
+            try (PreparedStatement ps = db.connection().prepareStatement(
+                    "SELECT parent_id, is_checkpoint FROM snapshots WHERE id = ?")) {
+                ps.setLong(1, cur);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        break;
+                    }
+                    boolean isCkpt = rs.getInt(2) == 1;
+                    Long parent = rs.getObject(1) == null ? null : rs.getLong(1);
+                    if (isCkpt) {
+                        break;
+                    }
+                    cur = parent;
+                }
+            }
+        }
+        Collections.reverse(chain);
+
+        SnapshotState state = new SnapshotState();
+        try (PreparedStatement psC = db.connection().prepareStatement(
+                "SELECT region_path, slot_index, deleted, blob_hash, orig_codec, timestamp FROM chunk_deltas WHERE snapshot_id = ?");
+             PreparedStatement psF = db.connection().prepareStatement(
+                     "SELECT rel_path, deleted, blob_hash, file_size, mtime_millis FROM file_deltas WHERE snapshot_id = ?")) {
+            for (Long id : chain) {
+                psC.setLong(1, id);
+                try (ResultSet rs = psC.executeQuery()) {
+                    while (rs.next()) {
+                        String region = rs.getString(1);
+                        int slot = rs.getInt(2);
+                        boolean del = rs.getInt(3) == 1;
+                        if (del) {
+                            state.removeChunk(region, slot);
+                        } else {
+                            state.putChunk(region, slot, new ChunkRef(
+                                    new ByteArrayKey(rs.getBytes(4)),
+                                    rs.getInt(5),
+                                    rs.getInt(6)
+                            ));
+                        }
+                    }
+                }
+                psF.setLong(1, id);
+                try (ResultSet rs = psF.executeQuery()) {
+                    while (rs.next()) {
+                        String rel = rs.getString(1);
+                        boolean del = rs.getInt(2) == 1;
+                        if (del) {
+                            state.files.remove(rel);
+                        } else {
+                            state.files.put(rel, new FileRef(
+                                    new ByteArrayKey(rs.getBytes(3)),
+                                    rs.getLong(4),
+                                    rs.getLong(5)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        return state;
+    }
+
+    private Long findBranchHead(String branch) throws SQLException {
+        try (PreparedStatement ps = db.connection().prepareStatement(
+                "SELECT head_snapshot FROM branches WHERE name = ?")) {
+            ps.setString(1, branch);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next() && rs.getObject(1) != null) {
+                    return rs.getLong(1);
+                }
+                return null;
+            }
+        }
+    }
+
+    private int distanceSinceLastCheckpoint(long snapshotId) throws SQLException {
+        int dist = 0;
+        Long cur = snapshotId;
+        while (cur != null) {
+            try (PreparedStatement ps = db.connection().prepareStatement(
+                    "SELECT parent_id, is_checkpoint FROM snapshots WHERE id = ?")) {
+                ps.setLong(1, cur);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) break;
+                    if (rs.getInt(2) == 1) break;
+                    dist++;
+                    cur = rs.getObject(1) == null ? null : rs.getLong(1);
+                }
+            }
+        }
+        return dist;
+    }
+
+    private Map<String, CachedEntry> loadScanCache(String branch) throws SQLException {
+        Map<String, CachedEntry> map = new HashMap<>();
+        try (PreparedStatement ps = db.connection().prepareStatement(
+                "SELECT rel_path, mtime_millis, file_size, mca_header FROM scan_cache WHERE branch = ?")) {
+            ps.setString(1, branch);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    map.put(rs.getString(1), new CachedEntry(rs.getLong(2), rs.getLong(3), rs.getBytes(4)));
+                }
+            }
+        }
+        return map;
+    }
+
+    private Set<ByteArrayKey> loadAllBlobHashes() throws SQLException {
+        Set<ByteArrayKey> hashes = new HashSet<>();
+        try (Statement st = db.connection().createStatement();
+             ResultSet rs = st.executeQuery("SELECT hash FROM blobs")) {
+            while (rs.next()) {
+                hashes.add(new ByteArrayKey(rs.getBytes(1)));
+            }
+        }
+        return hashes;
+    }
+
+    private Map<ByteArrayKey, Integer> loadAllBlobRawSizes() throws IOException {
+        Map<ByteArrayKey, Integer> sizes = new HashMap<>();
+        try (Statement st = db.connection().createStatement();
+             ResultSet rs = st.executeQuery("SELECT hash, raw_size FROM blobs")) {
+            while (rs.next()) {
+                sizes.put(new ByteArrayKey(rs.getBytes(1)), rs.getInt(2));
+            }
+            return sizes;
+        } catch (SQLException e) {
+            throw new IOException("Failed to load blob raw sizes", e);
+        }
+    }
+
+    private Map<Long, List<String>> loadTagsBySnapshot() throws SQLException {
+        Map<Long, List<String>> out = new HashMap<>();
+        try (Statement st = db.connection().createStatement();
+             ResultSet rs = st.executeQuery("SELECT snapshot_id, name FROM tags ORDER BY name ASC")) {
+            while (rs.next()) {
+                out.computeIfAbsent(rs.getLong(1), k -> new ArrayList<>()).add(rs.getString(2));
+            }
+        }
+        return out;
+    }
+
+    private static String computeContentHash(SnapshotState state) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            List<String> fileKeys = new ArrayList<>(state.files.keySet());
+            Collections.sort(fileKeys);
+            for (String k : fileKeys) {
+                md.update((byte) 'F');
+                md.update(k.getBytes(StandardCharsets.UTF_8));
+                md.update((byte) 0);
+                md.update(state.files.get(k).hash().bytes());
+            }
+            List<String> regionKeys = new ArrayList<>(state.chunks.keySet());
+            Collections.sort(regionKeys);
+            for (String rk : regionKeys) {
+                Map<Integer, ChunkRef> slots = state.chunks.get(rk);
+                List<Integer> slotList = new ArrayList<>(slots.keySet());
+                Collections.sort(slotList);
+                for (Integer slot : slotList) {
+                    md.update((byte) 'C');
+                    md.update(rk.getBytes(StandardCharsets.UTF_8));
+                    md.update((byte) (slot >>> 8));
+                    md.update((byte) (slot & 0xFF));
+                    md.update(slots.get(slot).hash().bytes());
+                }
+            }
+            return HexFormat.of().formatHex(md.digest());
+        } catch (NoSuchAlgorithmException e) {
+            return "";
+        }
+    }
+
+    private static String computeHotspotSummary(List<Object[]> chunkDeltaRows, SnapshotState prevForCkpt) {
+        if (chunkDeltaRows.isEmpty()) {
+            return "no chunk changes";
+        }
+        Map<String, int[]> bounds = new LinkedHashMap<>(); // [count, minX, maxX, minZ, maxZ]
+        for (Object[] row : chunkDeltaRows) {
+            String regionPath = (String) row[0];
+            if (!"region".equals(WorldLayoutScanner.extractRegionType(regionPath))) {
+                continue;
+            }
+            int slot = (Integer) row[1];
+            int del = (Integer) row[2];
+            if (prevForCkpt != null && del == 0) {
+                byte[] newHash = (byte[]) row[3];
+                Map<Integer, ChunkRef> pm = prevForCkpt.chunks.get(regionPath);
+                ChunkRef pr = pm == null ? null : pm.get(slot);
+                if (pr != null && java.util.Arrays.equals(pr.hash().bytes(), newHash)) {
+                    continue;
+                }
+            }
+            AnvilRegionReader.RegionCoords rc = AnvilRegionReader.parseRegionCoords(Path.of(regionPath));
+            int cx = rc.chunkX(slot);
+            int cz = rc.chunkZ(slot);
+            String dim = WorldLayoutScanner.extractDimensionLabel(regionPath);
+            int[] b = bounds.computeIfAbsent(dim, k -> new int[]{0, Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE});
+            b[0]++;
+            if (cx < b[1]) b[1] = cx;
+            if (cx > b[2]) b[2] = cx;
+            if (cz < b[3]) b[3] = cz;
+            if (cz > b[4]) b[4] = cz;
+        }
+        if (bounds.isEmpty()) {
+            return "metadata only";
+        }
+        String bestDim = null;
+        int[] best = null;
+        for (Map.Entry<String, int[]> e : bounds.entrySet()) {
+            if (best == null || e.getValue()[0] > best[0]) {
+                bestDim = e.getKey();
+                best = e.getValue();
+            }
+        }
+        return String.format("%s (%d..%d, %d..%d) ~%d chunks", bestDim, best[1], best[2], best[3], best[4], best[0]);
+    }
+
+    private static SnapshotInfo readSnapshotInfo(ResultSet rs, List<String> tags) throws SQLException {
+        Long parentId = rs.getObject(3) == null ? null : rs.getLong(3);
+        return new SnapshotInfo(
+                rs.getLong(1),
+                rs.getString(2),
+                parentId,
+                rs.getString(4),
+                rs.getLong(5),
+                rs.getString(6),
+                rs.getString(7),
+                rs.getInt(8) == 1,
+                rs.getString(9),
+                EnvironmentManifest.fromJson(rs.getString(10)),
+                rs.getString(11),
+                rs.getLong(12),
+                rs.getLong(13),
+                rs.getInt(14),
+                rs.getString(15),
+                tags
+        );
+    }
+
+    private static long queryLong(Statement st, String sql) throws SQLException {
+        try (ResultSet rs = st.executeQuery(sql)) {
+            return rs.next() ? rs.getLong(1) : 0L;
+        }
+    }
+
+    @Override
+    public synchronized void close() throws IOException {
+        db.close();
+    }
+}

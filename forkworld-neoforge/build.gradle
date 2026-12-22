@@ -1,0 +1,86 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev' version '2.0.151'
+    id 'idea'
+}
+
+base {
+    archivesName = mod_id
+}
+
+neoForge {
+    enable {
+        version = project.neo_version
+        disableRecompilation = true
+    }
+
+    runs {
+        server {
+            server()
+            programArgument '--nogui'
+            systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
+        }
+        configureEach {
+            systemProperty 'forge.logging.markers', 'REGISTRIES'
+            logLevel = org.slf4j.event.Level.INFO
+        }
+    }
+
+    mods {
+        "${mod_id}" {
+            sourceSet(sourceSets.main)
+        }
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation project(':forkworld-core')
+    implementation project(':forkworld-web')
+
+    // Bundle forkworld-core + forkworld-web + sqlite-jdbc + zstd-jni via NeoForge JarJar so a single JAR works drop-in.
+    // lz4-java, gson, and slf4j are already supplied by MC 26.3 / NeoForge at runtime.
+    jarJar(project(':forkworld-core'))
+    jarJar(project(':forkworld-web'))
+    jarJar("org.xerial:sqlite-jdbc:${sqlite_jdbc_version}")
+    jarJar("com.github.luben:zstd-jni:${zstd_jni_version}")
+
+    // Ensure dev runServer has bundled runtime deps available
+    runtimeOnly "org.xerial:sqlite-jdbc:${sqlite_jdbc_version}"
+    runtimeOnly "com.github.luben:zstd-jni:${zstd_jni_version}"
+}
+
+var generateModMetadata = tasks.register('generateModMetadata', ProcessResources) {
+    var replaceProperties = [
+            minecraft_version      : minecraft_version,
+            minecraft_version_range: minecraft_version_range,
+            neo_version            : neo_version,
+            mod_id                 : mod_id,
+            mod_name               : mod_name,
+            mod_license            : mod_license,
+            mod_version            : mod_version,
+    ]
+    inputs.properties replaceProperties
+    expand replaceProperties
+    from 'src/main/templates'
+    into 'build/generated/sources/modMetadata'
+}
+sourceSets.main.resources.srcDir generateModMetadata
+neoForge.ideSyncTask generateModMetadata
+
+tasks.named('downloadAssets').configure {
+    def executableName = org.gradle.internal.os.OperatingSystem.current().isWindows() ? 'java.exe' : 'java'
+    javaExecutable.set(new File(System.getProperty('java.home'), 'bin/' + executableName).absolutePath)
+}
+
+jar {
+    manifest {
+        attributes(
+                'Implementation-Title': mod_name,
+                'Implementation-Version': mod_version
+        )
+    }
+}

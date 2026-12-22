@@ -1,0 +1,129 @@
+package com.forkworld.neoforge.config;
+
+import net.neoforged.neoforge.common.ModConfigSpec;
+
+/**
+ * Local server configuration for ForkWorld (never synced to clients, keeping client optional).
+ */
+public final class ForkWorldConfig {
+    public static final ModConfigSpec SPEC;
+
+    public static final ModConfigSpec.ConfigValue<String> REPO_PATH;
+    public static final ModConfigSpec.ConfigValue<String> DEFAULT_BRANCH;
+    public static final ModConfigSpec.ConfigValue<String> EXPORT_DIRECTORY;
+    public static final ModConfigSpec.BooleanValue AUTO_BACKUP_ENABLED;
+    public static final ModConfigSpec.IntValue AUTO_BACKUP_INTERVAL_MINUTES;
+    public static final ModConfigSpec.BooleanValue ONLY_WHEN_PLAYERS_ONLINE;
+    public static final ModConfigSpec.BooleanValue BACKUP_ON_LAST_PLAYER_LEAVE;
+    public static final ModConfigSpec.IntValue ZSTD_LEVEL;
+    public static final ModConfigSpec.IntValue MAX_SNAPSHOTS_PER_BRANCH;
+    public static final ModConfigSpec.IntValue CHECKPOINT_INTERVAL;
+    public static final ModConfigSpec.BooleanValue USE_MIXIN_DIRTY_TRACKING;
+
+    // Web UI
+    public static final ModConfigSpec.BooleanValue WEB_ENABLED;
+    public static final ModConfigSpec.ConfigValue<String> WEB_BIND_HOST;
+    public static final ModConfigSpec.IntValue WEB_PORT;
+    public static final ModConfigSpec.ConfigValue<String> WEB_TOKEN;
+
+    // Hot chunk operations
+    public static final ModConfigSpec.BooleanValue HOT_OP_AUTO_BACKUP;
+    public static final ModConfigSpec.IntValue MAX_HOT_CHUNKS_PER_OP;
+    public static final ModConfigSpec.IntValue EVACUATE_BUFFER_CHUNKS;
+
+    // GFS Retention Policy
+    public static final ModConfigSpec.IntValue RETAIN_KEEP_LATEST;
+    public static final ModConfigSpec.IntValue RETAIN_KEEP_HOURLY;
+    public static final ModConfigSpec.IntValue RETAIN_KEEP_DAILY;
+    public static final ModConfigSpec.IntValue RETAIN_KEEP_WEEKLY;
+
+    static {
+        ModConfigSpec.Builder b = new ModConfigSpec.Builder();
+
+        b.push("storage");
+        REPO_PATH = b
+                .comment("Path to the SQLite CAS repository database, relative to the server directory (or absolute).")
+                .define("repoPath", "forkworld/repository.db");
+        DEFAULT_BRANCH = b
+                .comment("Default branch name used when the server starts.")
+                .define("defaultBranch", "main");
+        EXPORT_DIRECTORY = b
+                .comment("Directory where /forkworld export writes restored worlds, relative to server directory.")
+                .define("exportDirectory", "forkworld/exports");
+        ZSTD_LEVEL = b
+                .comment("Zstd compression level for newly stored blobs (1-19). Level 3 is fast with good ratio.")
+                .defineInRange("zstdLevel", 3, 1, 19);
+        CHECKPOINT_INTERVAL = b
+                .comment("Materialize a full delta checkpoint every N snapshots to bound parent-chain replay time.")
+                .defineInRange("checkpointInterval", 50, 5, 500);
+        b.pop();
+
+        b.push("backup");
+        AUTO_BACKUP_ENABLED = b
+                .comment("Enable automatic scheduled online backups.")
+                .define("autoBackupEnabled", true);
+        AUTO_BACKUP_INTERVAL_MINUTES = b
+                .comment("Interval in minutes between automatic backups.")
+                .defineInRange("autoBackupIntervalMinutes", 30, 1, 1440);
+        ONLY_WHEN_PLAYERS_ONLINE = b
+                .comment("Skip automatic backups when no players are online (unless the branch has no baseline yet).")
+                .define("onlyWhenPlayersOnline", true);
+        BACKUP_ON_LAST_PLAYER_LEAVE = b
+                .comment("Automatically trigger one incremental backup when the last online player disconnects and dirty chunks remain.")
+                .define("backupOnLastPlayerLeave", true);
+        MAX_SNAPSHOTS_PER_BRANCH = b
+                .comment("Legacy simple cap; 0 disables it in favor of GFS [retention] policy.")
+                .defineInRange("maxSnapshotsPerBranch", 0, 0, 10000);
+        USE_MIXIN_DIRTY_TRACKING = b
+                .comment("Use RegionFile Mixin dirty chunk tracking (compatible with Vanilla and C2ME).")
+                .define("useMixinDirtyTracking", true);
+        b.pop();
+
+        b.push("web");
+        WEB_ENABLED = b
+                .comment("Start the embedded ForkWorld Web management & chunk-diff map UI automatically on server start.")
+                .define("webEnabled", true);
+        WEB_BIND_HOST = b
+                .comment("Bind address for the Web UI. Defaults to 127.0.0.1 for safety; set 0.0.0.0 behind a firewall/proxy if needed.")
+                .define("webBindHost", "127.0.0.1");
+        WEB_PORT = b
+                .comment("TCP port for the embedded Web UI.")
+                .defineInRange("webPort", 8765, 1024, 65535);
+        WEB_TOKEN = b
+                .comment("Optional static access token. Leave blank to auto-generate a secure random token persisted in forkworld/web-token.txt.")
+                .define("webToken", "");
+        b.pop();
+
+        b.push("hot_ops");
+        HOT_OP_AUTO_BACKUP = b
+                .comment("Automatically create a safety snapshot before hot chunk restore/reset. Set false for maximum speed (evacuation and confirmation remain enforced).")
+                .define("hotOpAutoBackup", true);
+        MAX_HOT_CHUNKS_PER_OP = b
+                .comment("Safety limit on maximum chunks allowed in a single hot restore/reset operation.")
+                .defineInRange("maxHotChunksPerOp", 256, 1, 4096);
+        EVACUATE_BUFFER_CHUNKS = b
+                .comment("Extra chunk radius around target area when evacuating players to spawn before hot chunk ops.")
+                .defineInRange("evacuateBufferChunks", 2, 0, 16);
+        b.pop();
+
+        b.push("retention");
+        RETAIN_KEEP_LATEST = b
+                .comment("GFS retention: always keep the N newest snapshots per branch.")
+                .defineInRange("keepLatest", 24, 0, 1000);
+        RETAIN_KEEP_HOURLY = b
+                .comment("GFS retention: keep the newest snapshot for each of the last N distinct hours.")
+                .defineInRange("keepHourly", 12, 0, 720);
+        RETAIN_KEEP_DAILY = b
+                .comment("GFS retention: keep the newest snapshot for each of the last N distinct days.")
+                .defineInRange("keepDaily", 7, 0, 365);
+        RETAIN_KEEP_WEEKLY = b
+                .comment("GFS retention: keep the newest snapshot for each of the last N distinct weeks.")
+                .defineInRange("keepWeekly", 4, 0, 104);
+        b.pop();
+
+        SPEC = b.build();
+    }
+
+    private ForkWorldConfig() {
+    }
+}

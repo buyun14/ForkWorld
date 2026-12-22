@@ -1,0 +1,52 @@
+package com.forkworld.web;
+
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Optional bridge supplied by the live Minecraft server mod (forkworld-neoforge).
+ * When running offline via forkworld-cli web, bridge is null.
+ */
+public interface WebServerBridge {
+    record HotOpPreview(
+            String token,
+            String opType,
+            String dimension,
+            int x1,
+            int z1,
+            int x2,
+            int z2,
+            int totalChunks,
+            int loadedChunks,
+            int unloadedChunks,
+            int forceLoadedChunks,
+            List<String> affectedPlayers,
+            boolean autoBackupEnabled,
+            String message
+    ) {
+    }
+
+    record HotOpResult(
+            boolean ok,
+            int restoredOrResetChunks,
+            int hotSwappedLoadedChunks,
+            int deferredChunks,
+            List<String> evacuatedPlayers,
+            String message
+    ) {
+    }
+
+    boolean isOnlineServer();
+
+    Map<String, Object> getLiveServerStatus();
+
+    void triggerBackup(String message, boolean fullScan);
+
+    HotOpPreview previewChunkRestore(String ref, String dimension, int x1, int z1, int x2, int z2);
+
+    HotOpResult executeChunkRestore(String confirmToken);
+
+    HotOpPreview previewChunkReset(String dimension, int x1, int z1, int x2, int z2);
+
+    HotOpResult executeChunkReset(String confirmToken);
+}

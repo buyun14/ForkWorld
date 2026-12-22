@@ -1,0 +1,18 @@
+plugins {
+    id 'java-library'
+}
+
+dependencies {
+    api project(':forkworld-core')
+    testRuntimeOnly "org.slf4j:slf4j-simple:${slf4j_version}"
+}
+
+jar {
+    manifest {
+        attributes(
+                'Automatic-Module-Name': 'com.forkworld.web',
+                'Implementation-Title': 'ForkWorld Embedded Web UI',
+                'Implementation-Version': project.version
+        )
+    }
+}

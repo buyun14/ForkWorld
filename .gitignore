@@ -1,0 +1,30 @@
+# Gradle
+.gradle/
+build/
+*/build/
+run/
+*/run/
+out/
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.settings/
+.project
+.classpath
+
+# Local scratch / design notes / reference clones
+temp/
+references/
+
+# Runtime SQLite temporary files
+*.db
+*.db-wal
+*.db-shm
+
+# OS
+.DS_Store
+Thumbs.db

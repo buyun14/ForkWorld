@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ForkWorld — 世界版本控制与区块级可视化</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">◆</span>
+      <h1>ForkWorld</h1>
+      <span id="modeBadge" class="badge badge-muted">加载中...</span>
+    </div>
+    <div class="topbar-stats" id="topStats"></div>
+    <div class="topbar-actions">
+      <button id="btnBackup" class="btn btn-primary" hidden>立即热备份</button>
+      <button id="btnVerify" class="btn">完整性校验</button>
+      <button id="btnGc" class="btn">垃圾回收 GC</button>
+      <button id="btnRefresh" class="btn">刷新</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Sidebar: Branches, Tags & Timeline -->
+    <aside class="sidebar">
+      <section class="panel-section">
+        <div class="section-head">
+          <h2>分支 &amp; 标签</h2>
+          <button id="btnNewBranch" class="btn btn-xs">+ 分支</button>
+        </div>
+        <div id="branchList" class="chip-list"></div>
+        <div id="tagList" class="chip-list"></div>
+      </section>
+
+      <section class="panel-section compare-box">
+        <div class="section-head"><h2>快照对比</h2></div>
+        <div class="compare-grid">
+          <label>基准 A
+            <select id="selectRefA"></select>
+          </label>
+          <label>对比 B
+            <select id="selectRefB"><option value="">(不对比)</option></select>
+          </label>
+        </div>
+        <div id="diffSummary" class="diff-summary"></div>
+      </section>
+
+      <section class="panel-section timeline-section">
+        <div class="section-head">
+          <h2>快照时间线</h2>
+          <span id="snapCountLabel" class="muted"></span>
+        </div>
+        <div id="snapshotList" class="timeline"></div>
+      </section>
+    </aside>
+
+    <!-- Center: Interactive Dual-Layer Canvas Map -->
+    <section class="map-stage">
+      <div class="map-toolbar">
+        <div class="toolbar-group">
+          <label>维度
+            <select id="selectDim"></select>
+          </label>
+          <div class="segmented" id="viewModeGroup">
+            <button data-mode="overview" class="active">总览</button>
+            <button data-mode="heatmap">体积热力图</button>
+            <button data-mode="diff">差异 A→B</button>
+            <button data-mode="terrain">真实地形瓦片</button>
+          </div>
+        </div>
+        <div class="toolbar-group">
+          <span class="hint">拖拽平移 · 滚轮缩放 · Shift+拖拽框选 · 点击查看区块历史</span>
+          <button id="btnResetView" class="btn btn-xs">居中</button>
+        </div>
+      </div>
+
+      <div class="canvas-wrap" id="canvasWrap">
+        <canvas id="mapCanvas"></canvas>
+        <div id="hudCoords" class="hud hud-bl">Chunk (0, 0) | Block (0, 0)</div>
+        <div id="hudLegend" class="hud hud-br"></div>
+        <div id="mapLoading" class="map-loading" hidden>加载中...</div>
+      </div>
+    </section>
+
+    <!-- Right Inspector Drawer -->
+    <aside class="inspector">
+      <section class="panel-section">
+        <div class="section-head"><h2>区块 / 区域检查器</h2></div>
+        <div id="selectionInfo" class="muted">在地图上点击任意区块，或按住 Shift 拖拽框选区域。</div>
+      </section>
+
+      <section class="panel-section" id="previewSection" hidden>
+        <div class="section-head">
+          <h2>区块俯视预览</h2>
+          <span id="previewLabel" class="muted"></span>
+        </div>
+        <div id="swipeContainer" class="swipe-wrap">
+          <img id="imgA" alt="Snapshot A" class="swipe-img">
+          <img id="imgB" alt="Snapshot B" class="swipe-img swipe-top" hidden>
+          <input id="swipeSlider" type="range" min="0" max="100" value="50" hidden>
+        </div>
+        <div id="swipeCaption" class="swipe-caption"></div>
+      </section>
+
+      <section class="panel-section" id="hotOpSection" hidden>
+        <div class="section-head"><h2>热操作（仅在线服务端）</h2></div>
+        <div class="hot-op-actions">
+          <button id="btnPreviewRestore" class="btn btn-warn">预览热回滚至 A</button>
+          <button id="btnPreviewReset" class="btn btn-danger">预览删区重置</button>
+        </div>
+      </section>
+
+      <section class="panel-section history-section">
+        <div class="section-head"><h2>该区块历史版本</h2></div>
+        <div id="chunkHistoryList" class="history-list">
+          <div class="muted">未选择区块</div>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <!-- Confirmation Modal -->
+  <div id="modalBackdrop" class="modal-backdrop" hidden>
+    <div class="modal">
+      <h3 id="modalTitle">确认操作</h3>
+      <div id="modalBody" class="modal-body"></div>
+      <div class="modal-actions">
+        <button id="modalCancel" class="btn">取消</button>
+        <button id="modalConfirm" class="btn btn-danger">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>
