@@ -91,6 +91,27 @@
         <div id="selectionInfo" class="muted">在地图上点击任意区块，或按住 Shift 拖拽框选区域。</div>
       </section>
 
+      <section class="panel-section" id="atlas">
+        <div class="section-head"><h2>Atlas · 区域策略</h2>
+          <label><input type="checkbox" id="atlasVisible" checked> 显示图层</label>
+        </div>
+        <div id="atlasActivity" class="muted"></div>
+        <div class="atlasRow">
+          <input id="atlasName" maxlength="64" placeholder="区域名称" aria-label="区域名称">
+          <select id="atlasType" aria-label="区域策略"><option value="protect">保护</option><option value="trim">清理候选</option></select>
+        </div>
+        <label id="atlasSchedule" hidden>每 <input type="number" min="0" max="3650" id="atlasDays" value="0"> 天生成副本（0 手动）</label>
+        <div id="atlasAuto" class="muted"></div>
+        <div class="atlasRow">
+          <button class="btn" id="atlasSave">标记选区</button>
+          <button class="btn" id="atlasCompare">分析 A / B</button>
+        </div>
+        <div id="atlasSummary" class="muted"></div>
+        <div id="atlasRules"></div>
+        <button class="btn" id="atlasExport" disabled>导出清理副本</button>
+        <div class="muted">青框保护 · 橙框清理 · 黄色为玩家操作。仅导出新副本，未记录操作仍可能有建筑。</div>
+      </section>
+
       <section class="panel-section" id="previewSection" hidden>
         <div class="section-head">
           <h2>区块俯视预览</h2>

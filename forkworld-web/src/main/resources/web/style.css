@@ -44,7 +44,19 @@ html, body {
   border-right: 1px solid var(--border);
   display: flex; flex-direction: column; overflow: hidden;
 }
-.inspector { border-right: none; border-left: 1px solid var(--border); }
+.inspector { border-right: none; border-left: 1px solid var(--border); overflow-y:auto; }
+.inspector > section { flex-shrink:0; }
+.inspector .history-section { flex: 1 0 175px; }
+#atlas { font-size:12px; overflow-wrap:anywhere; }
+#atlas input:not([type=checkbox]), #atlas select { min-width:0; padding:6px; background:var(--bg); border:1px solid var(--border); border-radius:5px; color:var(--text); }
+#atlasName { flex:1; }
+#atlasDays { width:62px; }
+.atlasRow { display:flex; gap:6px; margin:7px 0; }
+#atlasRules { max-height:190px; overflow:auto; }
+#atlasRules .btn:first-child { flex:1; white-space:normal; text-align:left; overflow-wrap:anywhere; }
+#atlasExport { margin:6px 0; width:100%; }
+#atlas button:disabled { opacity:.45; cursor:default; }
+#atlasSummary { white-space:pre-line; }
 
 .panel-section {
   padding: 10px 12px;

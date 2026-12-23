@@ -162,6 +162,47 @@ public final class ForkWorldWebServer implements AutoCloseable {
     }
 
     private void handleApi(HttpExchange ex, String method, String path, Map<String, String> q) throws IOException {
+        if (path.startsWith("/api/atlas/")) {
+            var policies=repository.policies();
+            String dim=requireParam(q,"dim");
+            if (method.equals("GET") && path.equals("/api/atlas/layers")) {
+                sendJson(ex,200,Map.of("rules",policies.rules(dim),"activity",policies.activity(dim)));
+                return;
+            }
+            if (method.equals("GET") && path.equals("/api/atlas/compare")) {
+                var report=repository.atlas(requireParam(q,"from"),requireParam(q,"to"),dim);
+                sendJson(ex,200,report);
+                return;
+            }
+            if (method.equals("POST")) {
+                if (!"1".equals(ex.getRequestHeaders().getFirst("X-ForkWorld-Atlas")))
+                    throw new IllegalArgumentException("Missing Atlas request header");
+                JsonObject body=readJsonBody(ex);
+                if (path.equals("/api/atlas/rules")) {
+                    var zone=GSON.fromJson(body.get("zone"),ForkWorldRepository.Zone.class);
+                    policies.add(dim,body.get("name").getAsString(),zone,
+                            body.get("baseline").getAsLong(),body.get("days").getAsInt());
+                    sendJson(ex,200,policies.rules(dim));
+                    return;
+                }
+                if (path.equals("/api/atlas/remove")) {
+                    long id=body.get("id").getAsLong();
+                    if (policies.rules(dim).stream().noneMatch(rule -> rule.id()==id))
+                        throw new IllegalArgumentException("Unknown Atlas rule");
+                    policies.delete(id);
+                    sendJson(ex,200,policies.rules(dim));
+                    return;
+                }
+                if (path.equals("/api/atlas/export")) {
+                    Path root=exportDir==null ? repository.dbPath().getParent().resolve("exports") : exportDir;
+                    java.nio.file.Files.createDirectories(root);
+                    var target=root.resolve("atlas-"+java.util.UUID.randomUUID());
+                    var result=policies.export(dim,body.get("from").getAsLong(),body.get("to").getAsLong(),target);
+                    sendJson(ex,200,Map.of("path",target.toString(),"retained",result.restoredChunks()));
+                    return;
+                }
+            }
+        }
         if ("GET".equals(method) && path.equals("/api/status")) {
             RepositoryStats stats = repository.stats();
             Map<String, Object> out = new LinkedHashMap<>();

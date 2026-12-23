@@ -71,6 +71,7 @@
   async function refreshAll() {
     const st = await api('/api/status');
     state.online = !!st.onlineServer;
+    $('atlasAuto').textContent=st.live?.atlasAutoExport?'定时副本已开启 · 备份后检查':'定时副本关闭 · 允许手动导出';
     state.branches = st.branches || [];
     state.tags = st.tags || [];
 
@@ -241,11 +242,12 @@
     const spanZ = Math.max(16, d.maxChunkZ - d.minChunkZ + 1);
     const w = canvas.clientWidth || 800;
     const h = canvas.clientHeight || 600;
-    state.pxPerChunk = Math.max(1, Math.min(24, Math.min(w / spanX, h / spanZ) * 0.85));
+    state.pxPerChunk = Math.max(0.02, Math.min(24, Math.min(w / spanX, h / spanZ) * 0.85));
   }
 
   async function loadChunks() {
     if (!state.refA || !state.dim) return;
+    loadAtlas().catch(e=>toast(e.message));
     $('mapLoading').hidden = false;
     try {
       const cmp = state.refB ? `&compare=${encodeURIComponent(state.refB)}` : '';
@@ -367,6 +369,7 @@
       }
     }
 
+    drawAtlas(w,h,ppc);
     // Highlight selected rectangle
     if (state.selectedRect) {
       const r = state.selectedRect;
@@ -439,6 +442,7 @@
 
   async function inspectSelection(rect) {
     state.selectedRect = rect;
+    showActivity();
     const count = (rect.x2 - rect.x1 + 1) * (rect.z2 - rect.z1 + 1);
     $('selectionInfo').innerHTML =
       `<div>维度: <b>${state.dim}</b></div>` +
@@ -495,6 +499,140 @@
       }
     };
   }
+
+  const atlas = { rules: [], activity: [], rows: [], epoch: 0, dim: '' };
+  const atlasColors = [null, '#52bcfa', '#c394ff', null, null, '#ffac40', '#ef7da0', '#ffef58', '#ff6649'];
+  const covers = (z,x,y) => z.x1<=x && x<=z.x2 && z.z1<=y && y<=z.z2;
+  const atlasPost = (action,data,dim=state.dim) => api('/api/atlas/'+action+'?dim='+encodeURIComponent(dim), {
+    method:'POST', headers:{'X-ForkWorld-Atlas':'1'}, body:JSON.stringify(data)
+  });
+  function atlasRefs() {
+    const a=Number(state.refA), b=Number(state.refB);
+    if (!a || !b || a===b) throw Error('请选择同一分支的两个不同快照');
+    return {from:Math.min(a,b), to:Math.max(a,b)};
+  }
+
+  function drawAtlas(w,h,ppc) {
+    if (!$('atlasVisible').checked || atlas.dim!==state.dim) return;
+    const ox=w/2-state.camX*ppc, oz=h/2-state.camZ*ppc;
+    ctx.save();
+    ctx.globalAlpha=state.mode==='terrain' ? 0.41 : 0.92;
+    function dot(x,z,k) {
+      const a=ox+x*ppc,b=oz+z*ppc;
+      if (a < -ppc || b < -ppc || a>w || b>h || !atlasColors[k]) return;
+      ctx.fillStyle=atlasColors[k];
+      ctx.fillRect(a,b,Math.max(1,ppc),Math.max(1,ppc));
+    }
+    for (const [x,z,k] of atlas.rows) dot(x,z,k);
+    for (const [x,z] of atlas.activity) dot(x,z,7);
+    ctx.globalAlpha=1;
+    ctx.lineWidth=2;
+    for (const rule of atlas.rules) {
+      const r=rule.zone;
+      const rect=[ox+r.x1*ppc,oz+r.z1*ppc,(r.x2-r.x1+1)*ppc,(r.z2-r.z1+1)*ppc];
+      ctx.strokeStyle=r.mode==='protect'?'#40f3c8':'#ffa649';
+      ctx.fillStyle=ctx.strokeStyle+'20';
+      ctx.fillRect(...rect); ctx.strokeRect(...rect);
+      ctx.fillStyle=ctx.strokeStyle;
+      ctx.fillText(rule.name,rect[0]+3,rect[1]-4);
+    }
+    ctx.restore();
+  }
+
+  function showActivity() {
+    const r=state.selectedRect;
+    let adds=0, breaks=0, last=0;
+    for (const [x,z,a,b,t] of atlas.activity) {
+      if (r && !covers(r,x,z)) continue;
+      adds+=a; breaks+=b; last=Math.max(last,t);
+    }
+    $('atlasActivity').textContent=(r?'选区':'本维度')+' · 放置 '+adds+' · 破坏 '+breaks+
+      (last?' · 最近 '+fmtTime(last):' · 未记录');
+  }
+
+  async function loadAtlas() {
+    const epoch=++atlas.epoch, dim=state.dim;
+    if (atlas.dim!==dim) {
+      state.selectedRect=null; state.selectedChunk=null;
+      $('selectionInfo').textContent='点击区块或按 Shift 拖拽框选';
+      $('previewSection').hidden=true;
+    }
+    Object.assign(atlas,{rows:[],activity:[],rules:[],dim});
+    $('atlasRules').replaceChildren();
+    $('atlasExport').disabled=true;
+    $('atlasSummary').textContent='选择两个快照，按时间从早到晚分析。';
+    draw();
+    const layers=await api('/api/atlas/layers?dim='+encodeURIComponent(dim));
+    if (epoch!==atlas.epoch) return;
+    Object.assign(atlas,layers);
+    for (const rule of atlas.rules) {
+      const r=rule.zone;
+      const row=document.createElement('div'), focus=document.createElement('button'), del=document.createElement('button');
+      row.className='atlasRow'; focus.className=del.className='btn';
+      focus.textContent=(r.mode==='protect'?'保护 · ':'清理 · ')+rule.name+' ('+[r.x1,r.z1]+') → ('+[r.x2,r.z2]+')'+
+        (rule.days?' · 每 '+rule.days+' 天 · 基线 #'+rule.baseline+' · 下次 '+fmtTime(rule.nextRun)+' '+rule.lastResult:'');
+      focus.onclick=()=>{
+        centerViewOnDim({minChunkX:r.x1,maxChunkX:r.x2,minChunkZ:r.z1,maxChunkZ:r.z2});
+        inspectSelection(r);
+      };
+      del.textContent='移除';
+      del.onclick=()=>showConfirmModal('移除区域标记',rule.name+' · 仅删除策略，不删除区块',async()=>{
+        await atlasPost('remove',{id:rule.id},dim); await loadAtlas();
+      });
+      row.append(focus,del); $('atlasRules').append(row);
+    }
+    showActivity(); draw();
+  }
+
+  $('atlasVisible').onchange=draw;
+  $('atlasType').onchange=()=>{ $('atlasSchedule').hidden=$('atlasType').value!=='trim'; };
+  $('atlasSave').onclick=async()=>{
+    try {
+      const mode=$('atlasType').value, name=$('atlasName').value.trim();
+      const days=mode==='trim'?Number($('atlasDays').value):0;
+      if (!state.selectedRect || !name) throw Error('请框选区块并填写名称');
+      if (!Number.isInteger(days) || days<0 || days>3650) throw Error('周期应为 0 至 3650 的整数');
+      const baseline=days?atlasRefs().from:0;
+      await atlasPost('rules',{name,days,baseline,zone:{...state.selectedRect,mode}});
+      $('atlasName').value=''; await loadAtlas();
+    } catch(e) { toast(e.message); }
+  };
+
+  $('atlasCompare').onclick=async()=>{
+    const epoch=atlas.epoch;
+    try {
+      const {from,to}=atlasRefs();
+      $('atlasCompare').disabled=true; $('atlasExport').disabled=true;
+      $('atlasSummary').textContent='正在分析地形与建设记录…';
+      const report=await api('/api/atlas/compare?dim='+encodeURIComponent(state.dim)+'&from='+from+'&to='+to);
+      if (epoch!==atlas.epoch) return;
+      atlas.rows=report.rows;
+      const counts=Array(9).fill(0);
+      const protect=atlas.rules.filter(r=>r.zone.mode==='protect');
+      const trim=atlas.rules.filter(r=>r.zone.mode==='trim');
+      for (const row of atlas.rows) {
+        const [x,z,k]=row;
+        if (k===5 && !protect.some(r=>covers(r.zone,x,z)) && trim.some(r=>covers(r.zone,x,z))) row[2]=8;
+        counts[row[2]]++;
+      }
+      $('atlasVisible').checked=true;
+      $('atlasSummary').textContent='#'+from+' → #'+to+' · 蓝色方块编码相同 '+counts[1]+' · 紫色编码变化 '+counts[2]+
+        '\n橙色初筛 '+(counts[5]+counts[8])+' · 红色拟排除 '+counts[8]+' · 解析异常 '+counts[6];
+      $('atlasExport').disabled=!counts[8];
+      draw();
+    } catch(e) { $('atlasSummary').textContent=e.message; }
+    finally { $('atlasCompare').disabled=false; }
+  };
+  $('atlasExport').onclick=()=>{
+    const refs=atlasRefs(), dim=state.dim;
+    showConfirmModal('生成清理副本',dim+' · 从 #'+refs.to+' 导出，服务器将重算全部当前区域规则。原世界不变。',async()=>{
+      $('atlasExport').disabled=true;
+      try {
+        const result=await atlasPost('export',refs,dim);
+        toast('副本已生成 '+result.path+' · 保留 '+result.retained+' 条记录',12000);
+      } finally { await loadAtlas(); }
+    });
+  };
 
   // Event bindings
   $('swipeSlider').oninput = (e) => {
@@ -655,7 +793,7 @@
   canvas.addEventListener('wheel', e => {
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.25 : 0.8;
-    state.pxPerChunk = Math.max(0.5, Math.min(40, state.pxPerChunk * factor));
+    state.pxPerChunk = Math.max(0.02, Math.min(40, state.pxPerChunk * factor));
     draw();
   }, { passive: false });
 

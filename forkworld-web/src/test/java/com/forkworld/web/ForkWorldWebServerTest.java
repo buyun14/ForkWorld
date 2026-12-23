@@ -57,6 +57,20 @@ class ForkWorldWebServerTest {
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(200, html.statusCode());
             assertTrue(html.body().contains("ForkWorld"));
+            assertTrue(html.body().contains("atlasCompare"));
+            var rule=HttpRequest.newBuilder(URI.create(base+"/api/atlas/rules?dim=minecraft:overworld"))
+                    .header("Authorization","Bearer test-secret-token")
+                    .POST(HttpRequest.BodyPublishers.ofString("""
+                          {"name":"base","zone":{"mode":"protect","x1":-1,"x2":2,"z1":3,"z2":5},"days":0,"baseline":0}
+                          """));
+            assertEquals(400,client.send(rule.build(),HttpResponse.BodyHandlers.ofString()).statusCode());
+            var saved=client.send(rule.header("X-ForkWorld-Atlas","1").build(),HttpResponse.BodyHandlers.ofString());
+            assertEquals(200,saved.statusCode());
+            assertTrue(saved.body().contains("protect"));
+            var layers=HttpRequest.newBuilder(URI.create(base+"/api/atlas/layers?dim=minecraft:overworld"));
+            assertEquals(401,client.send(layers.build(),HttpResponse.BodyHandlers.ofString()).statusCode());
+            assertTrue(client.send(layers.header("Authorization","Bearer test-secret-token").build(),
+                    HttpResponse.BodyHandlers.ofString()).body().contains("base"));
 
             // Tile endpoint returns valid PNG even for empty region
             var tile = client.send(HttpRequest.newBuilder(URI.create(base + "/api/map/tile?ref=1&dim=minecraft:overworld&tx=0&tz=0"))
