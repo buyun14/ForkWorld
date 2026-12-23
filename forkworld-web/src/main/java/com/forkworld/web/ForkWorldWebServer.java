@@ -170,7 +170,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
                 return;
             }
             if (method.equals("GET") && path.equals("/api/atlas/compare")) {
-                var report=repository.atlas(requireParam(q,"from"),requireParam(q,"to"),dim);
+                var report=repository.previewAtlas(requireParam(q,"from"),requireParam(q,"to"),dim);
                 sendJson(ex,200,report);
                 return;
             }

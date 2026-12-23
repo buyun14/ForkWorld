@@ -1372,12 +1372,46 @@ public final class ForkWorldRepository implements AutoCloseable {
     public record Plan(String base,String head,String dimension,List<Zone> zones) {}
 
     /** Only inspect modern Anvil dimensions. Auxiliary data and ambiguity veto pruning. */
-    public synchronized Atlas atlas(String from,String to,String dim) throws IOException {
+    private final java.util.concurrent.atomic.AtomicBoolean atlasPreview = new java.util.concurrent.atomic.AtomicBoolean();
+
+    /** Materialize immutable refs under the repository lock, then read verified blobs independently.
+     * A concurrent GC can invalidate a preview but can never substitute different chunk contents. */
+    public Atlas previewAtlas(String from,String to,String dim) throws IOException {
+        if (!atlasPreview.compareAndSet(false,true)) throw new IOException("Atlas analysis already running");
+        try { return atlas(from,to,dim); }
+        finally { atlasPreview.set(false); }
+    }
+
+    public Atlas atlas(String from,String to,String dim) throws IOException {
         if (dim==null || !dim.matches("[a-z0-9_.-]+:[a-z0-9_./-]+") || dim.contains(".."))
             throw new IOException("Invalid dimension");
-        SnapshotInfo a=resolveSnapshotInfo(from), b=resolveSnapshotInfo(to);
-        if (a.id()>=b.id()) throw new IOException("Expected an earlier baseline");
-        SnapshotState old=resolveSnapshotState(a.id()), now=resolveSnapshotState(b.id());
+        SnapshotInfo a,b;
+        SnapshotState old,now;
+        synchronized (this) {
+            a=resolveSnapshotInfo(from);
+            b=resolveSnapshotInfo(to);
+            if (a.id()>=b.id()) throw new IOException("Expected an earlier baseline");
+            if (!a.branch().equals(b.branch())) throw new IOException("Choose snapshots on one branch");
+            old=resolveSnapshotState(a.id());
+            now=resolveSnapshotState(b.id());
+        }
+        String url="jdbc:sqlite:"+dbPath().toUri().toASCIIString()+"?mode=ro";
+        try (Connection reader=java.sql.DriverManager.getConnection(url);
+             PreparedStatement query=reader.prepareStatement("SELECT raw_size,codec,data FROM blobs WHERE hash=?")) {
+            return scanAtlas(dim,a,b,old,now,query);
+        } catch (SQLException e) { throw new IOException("Atlas read failed",e); }
+    }
+
+    private byte[] readAtlasBlob(PreparedStatement query,ChunkRef ref) throws SQLException,IOException {
+        query.setBytes(1,ref.hash().bytes());
+        try (var rs=query.executeQuery()) {
+            if (!rs.next()) throw new IOException("Snapshot changed or missing blob, repeat analysis");
+            return SqliteBlobStore.decodeAndVerify(ref.hash(),rs.getInt(1),rs.getInt(2),rs.getBytes(3));
+        }
+    }
+
+    private Atlas scanAtlas(String dim, SnapshotInfo a, SnapshotInfo b, SnapshotState old, SnapshotState now,
+                            PreparedStatement query) throws IOException,SQLException {
         String root="dimensions/"+dim.replace(':','/')+"/";
         if (old.chunks.keySet().stream().noneMatch(p->p.startsWith(root+"region/r.")))
             throw new IOException("Missing baseline terrain for "+dim);
@@ -1395,8 +1429,8 @@ public final class ForkWorldRepository implements AutoCloseable {
                 ChunkRef before=prior.get(slot), after=e.getValue();
                 int kind=0;
                 if (before==null || !before.hash().equals(after.hash())) {
-                    byte[] raw=blobStore.get(after.hash());
-                    byte[] previous=before==null?null:blobStore.get(before.hash());
+                    byte[] raw=readAtlasBlob(query,after);
+                    byte[] previous=before==null?null:readAtlasBlob(query,before);
                     try {
                         TerrainProbe p=new TerrainProbe(raw,x,z);
                         if (previous!=null) kind=p.sameBlocks(new TerrainProbe(previous,x,z))?1:2;

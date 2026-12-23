@@ -100,7 +100,8 @@ html, body {
 .badge-branch.active { border-color: var(--primary); color: #bfdbfe; }
 .badge-ckpt { border-color: #4c1d95; background: #2e1065; color: #d8b4fe; }
 
-.compare-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.compare-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; }
+.compare-grid select { width:100%; text-overflow:ellipsis; }
 .compare-grid label { font-size: 11px; color: var(--muted); display: flex; flex-direction: column; gap: 3px; }
 select {
   background: var(--panel-2); color: var(--text);

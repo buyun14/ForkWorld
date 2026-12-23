@@ -415,17 +415,20 @@
     }
 
     ctx.imageSmoothingEnabled = false;
-    const cmp = state.refB ? `&compare=${encodeURIComponent(state.refB)}` : '';
+    // Atlas supplies its own overlay. Render the newer snapshot underneath, even when A is older.
+    const comparing=atlas.rows.length>0 && $('atlasVisible').checked;
+    const ref=comparing ? Math.max(+state.refA,+state.refB) : state.refA;
+    const cmp = !comparing && state.refB ? `&compare=${encodeURIComponent(state.refB)}` : '';
     for (let tz = tMinZ; tz <= tMaxZ; tz++) {
       for (let tx = tMinX; tx <= tMaxX; tx++) {
-        const key = `${state.refA}|${state.refB}|${state.dim}|${tx}|${tz}`;
+        const key = `${ref}|${cmp}|${state.dim}|${tx}|${tz}`;
         let entry = state.tileImages.get(key);
         if (!entry) {
           const img = new Image();
           entry = { img, loaded: false };
           state.tileImages.set(key, entry);
           img.onload = () => { entry.loaded = true; draw(); };
-          img.src = `/api/map/tile?ref=${encodeURIComponent(state.refA)}&dim=${encodeURIComponent(state.dim)}&tx=${tx}&tz=${tz}${cmp}` +
+          img.src = `/api/map/tile?ref=${encodeURIComponent(ref)}&dim=${encodeURIComponent(state.dim)}&tx=${tx}&tz=${tz}${cmp}` +
             (urlToken ? `&token=${encodeURIComponent(urlToken)}` : '');
         }
         const [sx, sy] = worldToScreen(tx * 16, tz * 16);
@@ -509,6 +512,8 @@
   function atlasRefs() {
     const a=Number(state.refA), b=Number(state.refB);
     if (!a || !b || a===b) throw Error('请选择同一分支的两个不同快照');
+    const branch=id=>state.snapshots.find(s=>Number(s.id)===id)?.branch;
+    if (!branch(a) || branch(a)!==branch(b)) throw Error('请选择同一分支的两个快照');
     return {from:Math.min(a,b), to:Math.max(a,b)};
   }
 
@@ -630,7 +635,7 @@
       try {
         const result=await atlasPost('export',refs,dim);
         toast('副本已生成 '+result.path+' · 保留 '+result.retained+' 条记录',12000);
-      } finally { await loadAtlas(); }
+      } finally { $('atlasExport').disabled=!atlas.rows.some(row=>row[2]===8); }
     });
   };
 
