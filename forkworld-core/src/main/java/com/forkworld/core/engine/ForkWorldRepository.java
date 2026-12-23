@@ -594,6 +594,11 @@ public final class ForkWorldRepository implements AutoCloseable {
 
     public synchronized RestoreResult restore(String snapshotRef, Path targetDir, EnvironmentManifest currentEnv, boolean force)
             throws IOException {
+        return restoreFiltered(snapshotRef,targetDir,currentEnv,force,Map.of());
+    }
+
+    private RestoreResult restoreFiltered(String snapshotRef, Path targetDir, EnvironmentManifest currentEnv,
+                                          boolean force, Map<String,java.util.Set<Integer>> omitted) throws IOException {
         long start = System.currentTimeMillis();
         SnapshotInfo info = resolveSnapshotInfo(snapshotRef);
         Path normTarget = targetDir.toAbsolutePath().normalize();
@@ -623,17 +628,22 @@ public final class ForkWorldRepository implements AutoCloseable {
 
         // 2. Restore .mca / .mcc region files
         long restoredChunks = 0;
+        int writtenRegions = 0;
         for (Map.Entry<String, Map<Integer, ChunkRef>> re : state.chunks.entrySet()) {
             Path outMca = normTarget.resolve(re.getKey());
             Map<Integer, AnvilRegionReader.ChunkEntry> entries = new HashMap<>(re.getValue().size() * 2);
             for (Map.Entry<Integer, ChunkRef> ce : re.getValue().entrySet()) {
+                if (omitted.getOrDefault(re.getKey(), java.util.Set.of()).contains(ce.getKey())) continue;
                 ChunkRef ref = ce.getValue();
                 byte[] raw = blobStore.get(ref.hash());
                 totalRawBytes += raw.length;
                 entries.put(ce.getKey(), new AnvilRegionReader.ChunkEntry(ce.getKey(), ref.origCodec(), ref.timestamp(), raw));
                 restoredChunks++;
             }
-            AnvilRegionWriter.writeRegion(outMca, entries);
+            if (!entries.isEmpty()) {
+                AnvilRegionWriter.writeRegion(outMca, entries);
+                writtenRegions++;
+            }
         }
 
         EnvironmentManifest.EnvironmentDiff envDiff = currentEnv == null
@@ -641,7 +651,7 @@ public final class ForkWorldRepository implements AutoCloseable {
                 : info.envManifest().diffAgainst(currentEnv);
 
         return new RestoreResult(info.id(), info.uuid(), normTarget,
-                restoredChunks, state.chunks.size(), state.files.size(),
+                restoredChunks, writtenRegions, state.files.size(),
                 totalRawBytes, System.currentTimeMillis() - start, envDiff);
     }
 
@@ -1346,6 +1356,84 @@ public final class ForkWorldRepository implements AutoCloseable {
             }
         }
         return out;
+    }
+
+    public record Atlas(String base, String head, String dimension, long from, long to, List<int[]> rows) {}
+    public record Zone(int x1,int z1,int x2,int z2,String mode) {
+        boolean covers(int x,int z) { return x>=x1 && x<=x2 && z>=z1 && z<=z2; }
+    }
+    public record Plan(String base,String head,String dimension,List<Zone> zones) {}
+
+    /** Only inspect modern Anvil dimensions. Auxiliary data and ambiguity veto pruning. */
+    public synchronized Atlas atlas(String from,String to,String dim) throws IOException {
+        if (dim==null || !dim.matches("[a-z0-9_.-]+:[a-z0-9_./-]+") || dim.contains(".."))
+            throw new IOException("Invalid dimension");
+        SnapshotInfo a=resolveSnapshotInfo(from), b=resolveSnapshotInfo(to);
+        if (a.id()>=b.id()) throw new IOException("Expected an earlier baseline");
+        SnapshotState old=resolveSnapshotState(a.id()), now=resolveSnapshotState(b.id());
+        String root="dimensions/"+dim.replace(':','/')+"/";
+        if (old.chunks.keySet().stream().noneMatch(p->p.startsWith(root+"region/r.")))
+            throw new IOException("Missing baseline terrain for "+dim);
+        List<int[]> rows=new ArrayList<>();
+        for (var region:now.chunks.entrySet()) {
+            String path=region.getKey();
+            if (!path.startsWith(root+"region/r.")) continue;
+            var rc=AnvilRegionReader.parseRegionCoords(Path.of(path));
+            var prior=old.chunks.getOrDefault(path,Map.of());
+            String filename=path.substring(path.lastIndexOf('/')+1);
+            var entities=now.chunks.getOrDefault(root+"entities/"+filename,Map.of());
+            var poi=now.chunks.getOrDefault(root+"poi/"+filename,Map.of());
+            for (var e:region.getValue().entrySet()) {
+                int slot=e.getKey(), x=rc.chunkX(slot), z=rc.chunkZ(slot);
+                ChunkRef before=prior.get(slot), after=e.getValue();
+                int kind=0;
+                if (before==null || !before.hash().equals(after.hash())) {
+                    byte[] raw=blobStore.get(after.hash());
+                    byte[] previous=before==null?null:blobStore.get(before.hash());
+                    try {
+                        TerrainProbe p=new TerrainProbe(raw,x,z);
+                        if (previous!=null) kind=p.sameBlocks(new TerrainProbe(previous,x,z))?1:2;
+                        else if (entities.containsKey(slot)||poi.containsKey(slot)) kind=3;
+                        else if (p.blockEntities!=0 || p.inhabited!=0) kind=4;
+                        else kind=5;
+                    } catch (IOException invalid) { kind=6; }
+                }
+                rows.add(new int[]{x,z,kind});
+            }
+        }
+        if(rows.isEmpty()) throw new IOException("No modern region data for "+dim);
+        return new Atlas(a.uuid(),b.uuid(),dim,a.id(),b.id(),rows);
+    }
+
+    public synchronized RestoreResult exportPlan(String from,String to,Plan plan,Path target) throws IOException {
+        if(Files.exists(target) || plan.zones()==null || plan.zones().size()>512)
+            throw new IOException("Expected a new directory and at most 512 zones");
+        for (Zone zone:plan.zones()) {
+            if (zone==null || zone.x1()>zone.x2() || zone.z1()>zone.z2()
+                    || !("protect".equals(zone.mode()) || "trim".equals(zone.mode())))
+                throw new IOException("Invalid zone");
+        }
+        Atlas report=atlas(from,to,plan.dimension());
+        if(!report.base().equals(plan.base()) || !report.head().equals(plan.head()))
+            throw new IOException("Plan belongs to different snapshots");
+        Map<String,java.util.Set<Integer>> omitted=new HashMap<>();
+        for (int[] row:report.rows()) {
+            if(row[2]!=5) continue;
+            int x=row[0], z=row[1];
+            boolean selected=false;
+            for(Zone zone:plan.zones()) {
+                if (!zone.covers(x,z)) continue;
+                if (!"trim".equals(zone.mode())) { selected=false; break; }
+                selected=true;
+            }
+            if(selected) {
+                String path=WorldLayoutScanner.formatMc263RegionPath(report.dimension(),"region",x,z);
+                omitted.computeIfAbsent(path,k->new java.util.HashSet<>()).add(AnvilRegionReader.slotIndex(x,z));
+            }
+        }
+        if(omitted.isEmpty()) throw new IOException("No eligible chunks selected");
+        Files.createDirectory(target);
+        return restoreFiltered(Long.toString(report.to()),target,null,false,omitted);
     }
 
     // ==================== Pending Hot Ops Queue ====================

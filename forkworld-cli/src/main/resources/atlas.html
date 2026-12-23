@@ -1,0 +1,100 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ForkWorld · 区块规划</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0c151b;color:#e3edf1;font:14px/1.6 system-ui;display:grid;grid-template-columns:1fr 325px;height:100dvh}
+main{position:relative;min-width:0;overflow:hidden}canvas{width:100%;height:100%;touch-action:none;cursor:crosshair}
+aside{background:#14212b;padding:22px;overflow:auto;border-left:1px solid #324350}h1{font-size:23px;margin:3px 0}small,p{color:#a6bdca}small{letter-spacing:2px;color:#6ae0c7}h3{margin:20px 0 8px;font-size:15px}
+button,label{font:inherit;color:inherit;background:#243847;padding:7px 11px;border:1px solid #3b5364;border-radius:6px;cursor:pointer;margin:2px}
+button:hover,label:hover{border-color:#a5e7da}button.on,#save{background:#7de4ce;color:#0b2826;font-weight:bold}
+#legend div{display:flex;align-items:center;gap:9px;padding:3px}i{width:11px;height:11px;border-radius:2px}b{margin-left:auto;font-variant-numeric:tabular-nums}
+#stats{margin:14px 0;color:#ffad9c;font-size:17px}#info,nav{position:absolute;left:14px;background:#14212bee;border-radius:7px;padding:7px}nav{top:14px}#info{bottom:14px;pointer-events:none}#list{max-height:145px;overflow:auto;font:12px/2 monospace}#list button{padding:0 6px}
+@media(max-width:780px){body{display:block}main{height:57dvh}aside{padding:15px}}
+</style>
+<main><canvas></canvas><nav><button id="fit">全图</button><button id="plus">＋</button><button id="minus">－</button></nav><div id="info">滚轮缩放 · 拖动平移 · 北向上</div></main>
+<aside><small>FORKWORLD　/　ATLAS</small><h1>区块规划</h1><div id="title"></div>
+<h3>地形记录 · 目标快照</h3><div id="legend"></div>
+<h3>拖动框选 · 区块坐标</h3><div id="tools"><button class="on">移动</button><button>保护</button><button>清理</button></div>
+<p>仅橙色候选可选。保护区优先。零居住时间、无方块实体、无实体与 POI 记录仍可能有建筑。请核对返航路线和基地。</p>
+<div id="stats"></div><div id="list"></div>
+<button id="save">下载计划</button><label>载入计划<input type="file" hidden accept=".json"></label><button id="undo">撤销</button>
+<p>离线预览，仅保存 JSON。使用 trim-copy 生成新世界副本。原快照不变。方块状态相同仅指各层 block_states 字节相同，库存、实体和光照仍可能变化。</p></aside>
+<script>
+const report=__REPORT__;
+const {base,head,dimension,from,to,rows}=report;
+const $=id=>document.getElementById(id), canvas=document.querySelector('canvas'),g=canvas.getContext('2d');
+$('title').textContent=dimension+'　#'+from+' → #'+to;
+const names=['地形 NBT 相同','方块状态相同 · 其他差异','方块状态编码变化','新增 · 实体或 POI 记录','新增 · 居住或方块实体等','新增 · 待复核候选','解析异常 · 锁定'];
+const colors=['#61788d','#51b7d7','#bd92fa','#52b498','#95c872','#ffb654','#f778ac'];
+let mode=0,zones=[],drag=null,s,ox,oz,w,h;
+const index=new Map(),counts=names.map(()=>0),candidates=[];
+let l=Infinity,r=-Infinity,t=Infinity,b=-Infinity;
+for(const [x,z,k] of rows){
+ l=Math.min(l,x);r=Math.max(r,x);t=Math.min(t,z);b=Math.max(b,z);
+ counts[k]++;index.set(x*10000000+z,k);if(k===5)candidates.push([x,z]);
+}
+$('legend').innerHTML=names.map((n,i)=>'<div><i style="background:'+colors[i]+'"></i>'+n+'<b>'+counts[i].toLocaleString()+'</b></div>').join('');
+function fit(){
+ w=canvas.width=canvas.clientWidth;h=canvas.height=canvas.clientHeight;
+ s=Math.min(w/(r-l+1),h/(b-t+1))*.89;ox=w/2-(l+r+1)*s/2;oz=h/2-(t+b+1)*s/2;draw();
+}
+function box(a,c){return {x1:Math.min(a.x,c.x),x2:Math.max(a.x,c.x),z1:Math.min(a.z,c.z),z2:Math.max(a.z,c.z),mode:mode===1?'protect':'trim'}}
+function draw(){
+ g.clearRect(0,0,w,h);
+ const grid=2**Math.ceil(Math.log2(95/s));
+ g.fillStyle='#526875';g.font='11px monospace';
+ for(const axis of [0,1]){
+  const off=axis?oz:ox;
+  for(let i=Math.ceil(-off/s/grid)*grid;i*s+off<(axis?h:w);i+=grid){
+   let v=Math.round(i*s+off);g.fillStyle='#1b2c36';g.fillRect(axis?0:v,axis?v:0,axis?w:1,axis?1:h);
+   g.fillStyle='#7c939e';g.fillText(i,axis?4:v+3,axis?v-3:14);
+  }
+ }
+ for(const [x,z,k] of rows){
+  const a=ox+x*s,c=oz+z*s;if(a< -s||a>w||c< -s||c>h)continue;
+  g.fillStyle=colors[k];g.fillRect(a,c,Math.max(1.2,s-(s>6?1:0)),Math.max(1.2,s-(s>6?1:0)));
+ }
+ for(const v of drag&&mode?[...zones,box(drag,drag.last)]:zones){
+  const rect=[ox+v.x1*s,oz+v.z1*s,(v.x2-v.x1+1)*s,(v.z2-v.z1+1)*s];
+  g.strokeStyle=v.mode==='trim'?'#ff7669':'#68ffe0';g.fillStyle=g.strokeStyle+'26';g.fillRect(...rect);g.strokeRect(...rect);
+ }
+}
+function refresh(){
+ let n=0;
+ for(const [x,z] of candidates){
+  let take=false;
+  for(const v of zones)if(x>=v.x1&&x<=v.x2&&z>=v.z1&&z<=v.z2){take=v.mode==='trim';if(!take)break}
+  if(take)n++;
+ }
+ $('stats').textContent='副本将排除 '+n.toLocaleString()+' 个区块';
+ $('list').replaceChildren();
+ zones.forEach((v,i)=>{
+  const d=document.createElement('div'),btn=document.createElement('button');btn.textContent='×';btn.onclick=()=>{zones.splice(i,1);refresh()};
+  d.append(btn,(v.mode==='trim'?'清理 ':'保护 ')+[v.x1,v.z1]+' → '+[v.x2,v.z2]);$('list').append(d);
+ });draw();
+}
+function point(e){let a=e.clientX-canvas.getBoundingClientRect().left,c=e.clientY-canvas.getBoundingClientRect().top;return {a,c,x:Math.floor((a-ox)/s),z:Math.floor((c-oz)/s)}}
+function zoom(f,a=w/2,c=h/2){let k=Math.min(60,Math.max(.00001,s*f))/s;ox=a+(ox-a)*k;oz=c+(oz-c)*k;s*=k;draw()}
+canvas.onwheel=e=>{e.preventDefault();let p=point(e);zoom(e.deltaY>0?.8:1.25,p.a,p.c)};
+canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);drag={...point(e),last:point(e),ox,oz}};
+canvas.onpointermove=e=>{
+ let p=point(e),{x,z}=p;
+ $('info').textContent='区块 '+[x,z]+'　方块起点 '+[16*x,16*z]+'　'+(names[index.get(x*10000000+z)]||'无地形记录');
+ if(!drag)return;drag.last=p;if(!mode){ox=drag.ox+p.a-drag.a;oz=drag.oz+p.c-drag.c}draw();
+};
+canvas.onpointercancel=()=>{drag=null;draw()};
+canvas.onpointerup=e=>{if(mode&&drag&&zones.length<512)zones.push(box(drag,point(e)));drag=null;refresh()};
+[...$('tools').children].forEach((btn,i)=>btn.onclick=()=>{$('tools').children[mode].className='';mode=i;btn.className='on'});
+$('undo').onclick=()=>{zones.pop();refresh()};$('fit').onclick=fit;$('plus').onclick=()=>zoom(2);$('minus').onclick=()=>zoom(.5);
+$('save').onclick=()=>{
+ const a=document.createElement('a');a.download='plan-'+to+'.json';a.href=URL.createObjectURL(new Blob([JSON.stringify({base,head,dimension,zones},null,2)],{type:'application/json'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+};
+document.querySelector('input').onchange=async e=>{
+ try{
+  const p=JSON.parse(await e.target.files[0].text());
+  if(p.head!==head||p.base!==base||p.dimension!==dimension||!Array.isArray(p.zones)||p.zones.length>512||
+   !p.zones.every(v=>['trim','protect'].includes(v.mode)&&[v.x1,v.z1,v.x2,v.z2].every(n=>Number.isInteger(n)&&Math.abs(n)<=2000000)&&v.x1<=v.x2&&v.z1<=v.z2))throw Error();
+  zones=p.zones;refresh()
+ }catch{alert('无效计划，或快照、维度不匹配')}finally{e.target.value=''}
+};
+window.onresize=fit;fit();refresh();
+</script></html>

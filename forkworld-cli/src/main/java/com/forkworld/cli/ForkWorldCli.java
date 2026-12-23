@@ -60,6 +60,7 @@ public final class ForkWorldCli {
         ParsedArgs parsed = parseArgs(args);
         return switch (cmd) {
             case "backup" -> cmdBackup(parsed);
+            case "atlas", "trim-copy" -> cmdAtlas(parsed,cmd.equals("trim-copy"));
             case "list" -> cmdList(parsed);
             case "branch" -> cmdBranch(parsed);
             case "diff" -> cmdDiff(parsed);
@@ -180,6 +181,30 @@ public final class ForkWorldCli {
                 if (!d.envDiff().missingMods().isEmpty()) System.out.println("    Missing mods: " + d.envDiff().missingMods());
                 if (!d.envDiff().addedMods().isEmpty()) System.out.println("    Added mods: " + d.envDiff().addedMods());
                 if (!d.envDiff().changedVersions().isEmpty()) System.out.println("    Changed mods: " + d.envDiff().changedVersions());
+            }
+        }
+        return 0;
+    }
+
+    private static int cmdAtlas(ParsedArgs args,boolean trim) throws Exception {
+        var gson=new com.google.gson.Gson();
+        String from=args.requireOption("from"), to=args.requireOption("to");
+        Path out=Path.of(args.requireOption("out"));
+        try(var r=ForkWorldRepository.open(Path.of(args.requireOption("repo")))) {
+            if(trim) {
+                var plan=gson.fromJson(java.nio.file.Files.readString(Path.of(args.requireOption("plan"))),
+                        ForkWorldRepository.Plan.class);
+                System.out.println(r.exportPlan(from,to,plan,out));
+            } else {
+                var report=r.atlas(from,to,args.options.getOrDefault("dimension","minecraft:overworld"));
+                int[] counts=new int[7];
+                for(int[] row:report.rows()) counts[row[2]]++;
+                System.out.println("Atlas counts (0..6): "+java.util.Arrays.toString(counts));
+                try(var stream=ForkWorldCli.class.getResourceAsStream("/atlas.html")) {
+                    String html=new String(stream.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8);
+                    java.nio.file.Files.writeString(out,html.replace("__REPORT__",gson.toJson(report)),
+                            java.nio.file.StandardOpenOption.CREATE_NEW);
+                }
             }
         }
         return 0;
@@ -352,6 +377,8 @@ public final class ForkWorldCli {
                   tag     list | add <name> <ref> | remove <name> --repo <db>
                   retain  --repo <db> [--branch main] [--keep-latest 24] [--keep-hourly 12] [--keep-daily 7] [--keep-weekly 4]
                   diff    --repo <db> <refA> <refB>
+                  atlas --repo <copy.db> --from <ref> --to <ref> [--dimension minecraft:overworld] --out map.html
+                  trim-copy --repo <copy.db> --from <ref> --to <ref> --plan plan.json --out <new-dir>
                   restore --repo <db> <ref> --out <dir> [--force]
                   verify  --repo <db> [--ref <ref>]
                   delete  --repo <db> <ref>
