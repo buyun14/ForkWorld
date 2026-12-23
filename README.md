@@ -8,6 +8,8 @@ ForkWorld 将 Minecraft 世界视为可版本化的空间数据库：基于 **SQ
 
 ## 核心特性
 
+- **0.3.0-beta.1 · [Atlas 区域策略](ATLAS.md)**：在现有总览和真实地形图上标记保护区、清理候选区，按维度保存玩家放置与破坏记录。可比较两个快照，生成经过筛选的独立世界副本。定时导出默认关闭，原始备份仍包含所有区块。
+
 - **区块级 CAS 归一化去重**：解析 `.mca` 与外部 `.mcc`（支持 GZip / Zlib / None / LZ4），对解压后的完整区块字节流计算 SHA-256 并以 Zstd 压缩入库——彻底消除扇区重排、头部时间戳变更与 `.mca`/`.mcc` 迁移带来的去重失效。
 - **MC 26.3 & C2ME 原生兼容**：
   - 自适应识别 MC 26.3 `dimensions/<ns>/<path>/{region,entities,poi}`、`players/`、`streamsreflowing/` 及任意模组数据文件（同时兼容 1.21 布局）。
