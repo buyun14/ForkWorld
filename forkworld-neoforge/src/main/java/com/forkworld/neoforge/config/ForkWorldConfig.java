@@ -28,6 +28,7 @@ public final class ForkWorldConfig {
 
     // Hot chunk operations
     public static final ModConfigSpec.BooleanValue HOT_OP_AUTO_BACKUP;
+    public static final ModConfigSpec.BooleanValue ATLAS_AUTO_EXPORT;
     public static final ModConfigSpec.IntValue MAX_HOT_CHUNKS_PER_OP;
     public static final ModConfigSpec.IntValue EVACUATE_BUFFER_CHUNKS;
 
@@ -121,6 +122,8 @@ public final class ForkWorldConfig {
                 .defineInRange("keepWeekly", 4, 0, 104);
         b.pop();
 
+        ATLAS_AUTO_EXPORT = b.comment("Allow due Atlas rules to export trimmed copies after scheduled backups. Never edits live chunks.")
+                .define("atlasAutoExport", false);
         SPEC = b.build();
     }
 

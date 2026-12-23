@@ -197,9 +197,9 @@ public final class ForkWorldCli {
                 System.out.println(r.exportPlan(from,to,plan,out));
             } else {
                 var report=r.atlas(from,to,args.options.getOrDefault("dimension","minecraft:overworld"));
-                int[] counts=new int[7];
+                int[] counts=new int[8];
                 for(int[] row:report.rows()) counts[row[2]]++;
-                System.out.println("Atlas counts (0..6): "+java.util.Arrays.toString(counts));
+                System.out.println("Atlas counts (0..7): "+java.util.Arrays.toString(counts));
                 try(var stream=ForkWorldCli.class.getResourceAsStream("/atlas.html")) {
                     String html=new String(stream.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8);
                     java.nio.file.Files.writeString(out,html.replace("__REPORT__",gson.toJson(report)),

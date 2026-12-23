@@ -125,6 +125,7 @@ public final class OnlineBackupCoordinator {
                 DirtyRegionTracker t = DirtyRegionTracker.getInstance();
                 Map<String, Object> m = new HashMap<>();
                 m.put("activeBranch", activeBranch.get());
+                m.put("atlasAutoExport", ForkWorldConfig.ATLAS_AUTO_EXPORT.get());
                 m.put("busy", busy.get());
                 m.put("dirtyChunks", t.pendingDirtyChunks());
                 m.put("dirtyRegions", t.pendingDirtyRegions());
@@ -269,7 +270,23 @@ public final class OnlineBackupCoordinator {
         server = null;
     }
 
+    private long atlasTicks;
+    private final AtomicBoolean flushing = new AtomicBoolean();
+
+    public void markBuild(ServerLevel level, net.minecraft.core.BlockPos pos, boolean placed) {
+        if (repository != null) repository.policies().mark(level.dimension().identifier().toString(),
+                pos.getX() >> 4, pos.getZ() >> 4, placed);
+    }
+
     public void onServerTick(MinecraftServer srv) {
+        if (repository!=null && ++atlasTicks%200==0 && repository.policies().dirty() && flushing.compareAndSet(false,true)) {
+            var policies=repository.policies();
+            worker.submit(() -> {
+                try { policies.flush(); }
+                catch (IOException e) { LOGGER.warn("Atlas activity flush failed, retrying",e); }
+                finally { flushing.set(false); }
+            });
+        }
         if (!ForkWorldConfig.AUTO_BACKUP_ENABLED.get() || repository == null || busy.get()) {
             return;
         }
@@ -427,6 +444,10 @@ public final class OnlineBackupCoordinator {
                     notifyOnMain(srv, feedback, Component.literal("[ForkWorld] " + summary));
 
                     if ("scheduled".equals(reason)) {
+                        if (ForkWorldConfig.ATLAS_AUTO_EXPORT.get()) {
+                            try { repository.policies().runDue(System.currentTimeMillis(), res.snapshotId(), exportDir); }
+                            catch (Exception e) { LOGGER.warn("Atlas export failed",e); }
+                        }
                         int pruned = 0;
                         int maxKeep = ForkWorldConfig.MAX_SNAPSHOTS_PER_BRANCH.get();
                         if (maxKeep > 0) {

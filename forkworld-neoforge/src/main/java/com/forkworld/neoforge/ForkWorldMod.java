@@ -12,6 +12,11 @@ import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.server.ServerStartingEvent;
 import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
+import net.neoforged.neoforge.event.level.BlockEvent;
+import net.neoforged.neoforge.event.level.block.BreakBlockEvent;
+import net.neoforged.bus.api.EventPriority;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.ServerLevel;
 
 /**
  * ForkWorld NeoForge 26.3 entrypoint.
@@ -30,6 +35,20 @@ public final class ForkWorldMod {
         NeoForge.EVENT_BUS.addListener(this::onServerStopping);
         NeoForge.EVENT_BUS.addListener(this::onServerTickPost);
         NeoForge.EVENT_BUS.addListener(this::onPlayerLoggedOut);
+        NeoForge.EVENT_BUS.addListener(EventPriority.LOWEST, this::onPlace);
+        NeoForge.EVENT_BUS.addListener(EventPriority.LOWEST, this::onBreak);
+    }
+
+    private void onPlace(BlockEvent.EntityPlaceEvent event) {
+        if (!(event.getEntity() instanceof ServerPlayer) || !(event.getLevel() instanceof ServerLevel level)) return;
+        if (event instanceof BlockEvent.EntityMultiPlaceEvent multi) {
+            for (var snapshot : multi.getReplacedBlockSnapshots()) coordinator.markBuild(level,snapshot.getPos(),true);
+        } else coordinator.markBuild(level,event.getPos(),true);
+    }
+
+    private void onBreak(BreakBlockEvent event) {
+        if (event.getPlayer() instanceof ServerPlayer && event.getLevel() instanceof ServerLevel level)
+            coordinator.markBuild(level,event.getPos(),false);
     }
 
     private void onRegisterCommands(RegisterCommandsEvent event) {

@@ -59,6 +59,32 @@ class AtlasTest {
             assertFalse(present.get(6));
             assertEquals(10,repo.restore("2",tmp.resolve("complete"),null).restoredChunks());
             assertTrue(AnvilRegionReader.getPresentSlots(AnvilRegionReader.readHeader(world.resolve(region))).get(6));
+            var p=repo.policies();
+            p.add(a.dimension(),"base",zones.get(0),0,0);
+            p.add(a.dimension(),"route",zones.get(1),1,1);
+            assertThrows(IOException.class,()->p.checkHot(a.dimension(),-28,0,-27,0));
+            p.checkHot("minecraft:the_nether",-28,0,-27,0);
+            assertEquals(9,p.export(a.dimension(),1,2,tmp.resolve("manual")).restoredChunks());
+            p.runDue(1,2,tmp.resolve("jobs"));
+            assertFalse(Files.exists(tmp.resolve("jobs")));
+            long now=System.currentTimeMillis()+90000000L;
+            p.runDue(now,2,tmp.resolve("jobs"));
+            assertTrue(Files.exists(tmp.resolve("jobs/atlas-2-2-"+now).resolve(region)));
+            p.runDue(now+1,2,tmp.resolve("jobs"));
+            assertFalse(Files.exists(tmp.resolve("jobs/atlas-2-2-"+(now+1))));
+            p.mark(a.dimension(),-26,0,true);
+            p.mark(a.dimension(),-26,0,false);
+            assertThrows(IOException.class,()->p.export(a.dimension(),1,2,tmp.resolve("blocked")));
+        }
+        try(var repo=ForkWorldRepository.open(tmp.resolve("test.db"))) {
+            var p=repo.policies();
+            assertEquals(2,p.rules(null).size());
+            assertTrue(p.built("minecraft:overworld",-26,0));
+            var activity=p.activity("minecraft:overworld").getFirst();
+            assertEquals(1,activity[2]);
+            assertEquals(1,activity[3]);
+            p.delete(1);
+            assertEquals(1,p.rules(null).size());
         }
     }
 }

@@ -101,13 +101,20 @@ public final class ForkWorldRepository implements AutoCloseable {
         }
     }
 
-    private ForkWorldRepository(RepositoryDatabase db) {
+    private final AtlasPolicies policies;
+
+    public AtlasPolicies policies() { return policies; }
+
+    private ForkWorldRepository(RepositoryDatabase db) throws IOException {
         this.db = db;
         this.blobStore = new SqliteBlobStore(db);
+        this.policies = new AtlasPolicies(this,db.connection());
     }
 
     public static ForkWorldRepository open(Path dbPath) throws IOException {
-        return new ForkWorldRepository(RepositoryDatabase.open(dbPath));
+        var db=RepositoryDatabase.open(dbPath);
+        try { return new ForkWorldRepository(db); }
+        catch (IOException e) { db.close(); throw e; }
     }
 
     public Path dbPath() {
@@ -1398,6 +1405,7 @@ public final class ForkWorldRepository implements AutoCloseable {
                         else kind=5;
                     } catch (IOException invalid) { kind=6; }
                 }
+                if (policies.built(dim,x,z)) kind=7;
                 rows.add(new int[]{x,z,kind});
             }
         }
@@ -1417,9 +1425,11 @@ public final class ForkWorldRepository implements AutoCloseable {
         if(!report.base().equals(plan.base()) || !report.head().equals(plan.head()))
             throw new IOException("Plan belongs to different snapshots");
         Map<String,java.util.Set<Integer>> omitted=new HashMap<>();
+        List<Zone> protectedZones=policies.protections(report.dimension());
         for (int[] row:report.rows()) {
             if(row[2]!=5) continue;
             int x=row[0], z=row[1];
+            if(policies.built(report.dimension(),x,z) || protectedZones.stream().anyMatch(v -> v.covers(x,z))) continue;
             boolean selected=false;
             for(Zone zone:plan.zones()) {
                 if (!zone.covers(x,z)) continue;
@@ -1749,6 +1759,6 @@ public final class ForkWorldRepository implements AutoCloseable {
 
     @Override
     public synchronized void close() throws IOException {
-        db.close();
+        try { policies.flush(); } finally { db.close(); }
     }
 }

@@ -104,6 +104,7 @@ public final class HotChunkService {
         }
 
         ForkWorldRepository repo = requireRepo();
+        repo.policies().checkHot(dimension,x1,z1,x2,z2);
         String resolvedRef = null;
         if ("restore".equals(opType)) {
             SnapshotInfo snap = repo.resolveSnapshotInfo(ref);
@@ -164,6 +165,7 @@ public final class HotChunkService {
         if (pc == null) {
             throw new IllegalArgumentException("Invalid or expired confirmation token: " + confirmToken);
         }
+        requireRepo().policies().checkHot(pc.dimension,pc.x1,pc.z1,pc.x2,pc.z2);
         if ("restore".equals(pc.opType)) {
             return executeRestore(server, pc);
         } else {
@@ -341,6 +343,7 @@ public final class HotChunkService {
             for (PendingOp op : ops) {
                 if ("RESET".equals(op.opType())) {
                     try {
+                        repo.policies().checkHot(op.dimension(),op.chunkX(),op.chunkZ(),op.chunkX(),op.chunkZ());
                         ServerLevel level = resolveLevel(server, op.dimension());
                         level.getChunkSource().chunkMap.write(new ChunkPos(op.chunkX(), op.chunkZ()), (CompoundTag) null);
                         repo.markPendingOpDone(op.id(), "DONE");
