@@ -1,160 +1,169 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ForkWorld — 世界版本控制与区块级可视化</title>
-  <link rel="stylesheet" href="/style.css">
-</head>
-<body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="logo">◆</span>
-      <h1>ForkWorld</h1>
-      <span id="modeBadge" class="badge badge-muted">加载中...</span>
-    </div>
-    <div class="topbar-stats" id="topStats"></div>
-    <div class="topbar-actions">
-      <button id="btnBackup" class="btn btn-primary" hidden>立即热备份</button>
-      <button id="btnVerify" class="btn">完整性校验</button>
-      <button id="btnGc" class="btn">垃圾回收 GC</button>
-      <button id="btnRefresh" class="btn">刷新</button>
-    </div>
-  </header>
-
-  <main class="workspace">
-    <!-- Left Sidebar: Branches, Tags & Timeline -->
-    <aside class="sidebar">
-      <section class="panel-section">
-        <div class="section-head">
-          <h2>分支 &amp; 标签</h2>
-          <button id="btnNewBranch" class="btn btn-xs">+ 分支</button>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>ForkWorld · 世界工作区</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <nav>
+      <strong
+        ><svg viewBox="0 0 32 32" width="30">
+          <path fill="#6956ea" d="M16 0 31 8 16 16 1 8Z" />
+          <path fill="#9484ff" d="M1 11 16 19 31 11V17L16 25 1 17Z" />
+          <path fill="#4933c5" d="M1 20 16 28 31 20V24L16 32 1 24Z" /></svg
+        >ForkWorld</strong
+      >
+      <small>工作空间</small>
+      <button data-page="home" class="active" data-icon="grid">概览</button>
+      <button data-page="snaps" data-icon="stack">快照</button>
+      <button data-page="map" data-icon="map">地图与区块</button>
+      <button data-page="tasks" data-icon="list">任务中心 <b id="running"></b></button>
+      <footer>
+        <div id="modeBadge">连接中…</div>
+        ForkWorld　0.4.0
+      </footer>
+    </nav>
+    <main>
+      <header>
+        <span>工作空间　/　<b id="title">概览</b></span
+        ><span class="grow"></span>
+        <button id="taskStatus" data-page="tasks" hidden></button>
+        <button id="btnRefresh" title="刷新数据" data-icon="refresh">刷新</button>
+        <button id="btnBackup" class="primary job" hidden>＋ 创建快照</button>
+      </header>
+      <div id="error" role="alert" hidden></div>
+      <section id="home">
+        <h1>仓库概览</h1>
+        <div id="topStats" class="metrics">正在读取仓库…</div>
+        <div class="columns">
+          <article>
+            <h2>区块数量趋势 <small id="trendHint"></small></h2>
+            <div id="trend"></div>
+          </article>
+          <article class="operations">
+            <h2>仓库维护</h2>
+            <button id="btnVerify" class="job" data-icon="shield">完整性校验</button>
+            <button id="btnGc" class="job" data-icon="bin">回收孤立对象</button>
+            <div id="storage"></div>
+          </article>
         </div>
-        <div id="branchList" class="chip-list"></div>
-        <div id="tagList" class="chip-list"></div>
+        <article>
+          <h2>最近快照 <button data-page="snaps">查看全部 →</button></h2>
+          <div id="recent"></div>
+        </article>
       </section>
-
-      <section class="panel-section compare-box">
-        <div class="section-head"><h2>快照对比</h2></div>
-        <div class="compare-grid">
-          <label>基准 A
-            <select id="selectRefA"></select>
-          </label>
-          <label>对比 B
-            <select id="selectRefB"><option value="">(不对比)</option></select>
-          </label>
-        </div>
-        <div id="diffSummary" class="diff-summary"></div>
+      <section id="snaps" hidden>
+        <h1>快照 <small id="snapCountLabel"></small><button id="btnNewBranch">＋ 新建分支</button></h1>
+        <div class="row" id="branchList"></div>
+        <div class="row" id="tagList"></div>
+        <article><div id="snapshotList"></div></article>
       </section>
-
-      <section class="panel-section timeline-section">
-        <div class="section-head">
-          <h2>快照时间线</h2>
-          <span id="snapCountLabel" class="muted"></span>
-        </div>
-        <div id="snapshotList" class="timeline"></div>
+      <section id="tasks" hidden>
+        <h1>任务中心</h1>
+        <p>记录保留至本次服务结束。历史任务可在服务端日志中按编号查找。</p>
+        <article id="taskList"></article>
       </section>
-    </aside>
-
-    <!-- Center: Interactive Dual-Layer Canvas Map -->
-    <section class="map-stage">
-      <div class="map-toolbar">
-        <div class="toolbar-group">
-          <label>维度
-            <select id="selectDim"></select>
-          </label>
-          <div class="segmented" id="viewModeGroup">
-            <button data-mode="overview" class="active">总览</button>
-            <button data-mode="heatmap">体积热力图</button>
-            <button data-mode="diff">差异 A→B</button>
-            <button data-mode="terrain">真实地形瓦片</button>
+      <section id="map" hidden>
+        <div class="tools">
+          <select id="selectDim" aria-label="维度"></select>
+          <form id="locate">
+            <input id="coords" placeholder="方块坐标 X Y Z" aria-label="方块坐标" /><button>定位</button>
+          </form>
+          <div id="viewModeGroup">
+            <button data-mode="overview" class="active">概览</button><button data-mode="heatmap">热力</button
+            ><button data-mode="terrain">地形</button><button data-mode="split">分屏</button
+            ><button data-mode="swipe">滑动</button><button data-mode="diff">差异</button>
           </div>
+          <button id="btnResetView">适配</button
+          ><button id="panelToggle" data-icon="panel" title="切换检查器"></button>
         </div>
-        <div class="toolbar-group">
-          <span class="hint">拖拽平移 · 滚轮缩放 · Shift+拖拽框选 · 点击查看区块历史</span>
-          <button id="btnResetView" class="btn btn-xs">居中</button>
+        <div id="workspace">
+          <div id="canvasWrap">
+            <canvas id="mapCanvas"></canvas>
+            <div id="mapLoading" hidden></div>
+            <div id="hudLegend"></div>
+            <div id="hudCoords">拖动平移 · 滚轮缩放 · Shift 拖动框选</div>
+            <input id="divider" aria-label="滑动对比" type="range" min="2" max="98" hidden />
+          </div>
+          <aside id="panel">
+            <h2>区块检查器</h2>
+            <p id="selectionInfo">点击区块或按 Shift 拖动框选</p>
+            <div id="hotOpSection" hidden>
+              <label
+                >恢复来源
+                <select id="source"></select
+              ></label>
+              <div class="row">
+                <button id="restore" class="primary job">预览恢复</button
+                ><button id="reset" class="danger job">预览重置</button>
+              </div>
+              <p id="missing"></p>
+            </div>
+            <div id="previewSection" hidden>
+              <h3>单块预览 <span id="previewLabel"></span></h3>
+              <div class="preview"><img id="imgA" alt="A 无预览" /><img id="imgB" alt="B 无预览" hidden /></div>
+              <input type="range" id="swipeSlider" aria-label="单块对比" hidden />
+              <div id="swipeCaption"></div>
+              <details>
+                <summary>此区块的历史</summary>
+                <div id="chunkHistoryList"></div>
+              </details>
+            </div>
+            <details>
+              <summary>版本差异</summary>
+              <button id="diffBtn">读取全维度与模组差异</button>
+              <p id="diffSummary"></p>
+            </details>
+            <details id="zones">
+              <summary>Atlas · 区域管理</summary>
+              <label><input id="atlasVisible" type="checkbox" checked /> 标记与活动图层</label>
+              <p id="atlasActivity"></p>
+              <div id="atlasRules"></div>
+              <div class="row">
+                <select id="atlasType">
+                  <option value="protect">保护</option>
+                  <option value="trim">清理副本</option>
+                </select>
+                <input id="atlasName" placeholder="区域名" />
+              </div>
+              <label id="atlasSchedule" hidden
+                >导出周期（天，0 关闭）<input id="atlasDays" type="number" min="0" value="0"
+              /></label>
+              <button id="atlasSave">保存选区规则</button>
+              <p id="atlasAuto"></p>
+              <button id="atlasCompare" class="job">深度分析 A / B</button>
+              <p id="atlasSummary"></p>
+              <button id="atlasExport" class="job" disabled>导出清理副本</button>
+              <p>只写入副本，原世界保持不变。</p>
+            </details>
+          </aside>
         </div>
-      </div>
-
-      <div class="canvas-wrap" id="canvasWrap">
-        <canvas id="mapCanvas"></canvas>
-        <div id="hudCoords" class="hud hud-bl">Chunk (0, 0) | Block (0, 0)</div>
-        <div id="hudLegend" class="hud hud-br"></div>
-        <div id="mapLoading" class="map-loading" hidden>加载中...</div>
-      </div>
-    </section>
-
-    <!-- Right Inspector Drawer -->
-    <aside class="inspector">
-      <section class="panel-section">
-        <div class="section-head"><h2>区块 / 区域检查器</h2></div>
-        <div id="selectionInfo" class="muted">在地图上点击任意区块，或按住 Shift 拖拽框选区域。</div>
+        <div class="time">
+          <div class="row">
+            <b>A</b
+            ><select id="selectRefA" aria-label="快照 A"></select
+            ><button id="swap" title="交换 A B">⇄</button> <b>B</b
+            ><select id="selectRefB" aria-label="快照 B"></select
+            ><span id="cursor"></span>
+          </div>
+          <input id="timeline" type="range" aria-label="时间机器" />
+        </div>
       </section>
-
-      <section class="panel-section" id="atlas">
-        <div class="section-head"><h2>Atlas · 区域策略</h2>
-          <label><input type="checkbox" id="atlasVisible" checked> 显示图层</label>
+    </main>
+    <dialog id="modal">
+      <form id="confirmForm">
+        <h2 id="question"></h2>
+        <p id="body"></p>
+        <div id="fields"></div>
+        <p id="warning" role="alert"></p>
+        <div class="row">
+          <button type="button" id="cancel">取消</button><button id="confirm" class="primary">确认</button>
         </div>
-        <div id="atlasActivity" class="muted"></div>
-        <div class="atlasRow">
-          <input id="atlasName" maxlength="64" placeholder="区域名称" aria-label="区域名称">
-          <select id="atlasType" aria-label="区域策略"><option value="protect">保护</option><option value="trim">清理候选</option></select>
-        </div>
-        <label id="atlasSchedule" hidden>每 <input type="number" min="0" max="3650" id="atlasDays" value="0"> 天生成副本（0 手动）</label>
-        <div id="atlasAuto" class="muted"></div>
-        <div class="atlasRow">
-          <button class="btn" id="atlasSave">标记选区</button>
-          <button class="btn" id="atlasCompare">分析 A / B</button>
-        </div>
-        <div id="atlasSummary" class="muted"></div>
-        <div id="atlasRules"></div>
-        <button class="btn" id="atlasExport" disabled>导出清理副本</button>
-        <div class="muted">青框保护 · 橙框清理 · 黄色为玩家操作。仅导出新副本，未记录操作仍可能有建筑。</div>
-      </section>
-
-      <section class="panel-section" id="previewSection" hidden>
-        <div class="section-head">
-          <h2>区块俯视预览</h2>
-          <span id="previewLabel" class="muted"></span>
-        </div>
-        <div id="swipeContainer" class="swipe-wrap">
-          <img id="imgA" alt="Snapshot A" class="swipe-img">
-          <img id="imgB" alt="Snapshot B" class="swipe-img swipe-top" hidden>
-          <input id="swipeSlider" type="range" min="0" max="100" value="50" hidden>
-        </div>
-        <div id="swipeCaption" class="swipe-caption"></div>
-      </section>
-
-      <section class="panel-section" id="hotOpSection" hidden>
-        <div class="section-head"><h2>热操作（仅在线服务端）</h2></div>
-        <div class="hot-op-actions">
-          <button id="btnPreviewRestore" class="btn btn-warn">预览热回滚至 A</button>
-          <button id="btnPreviewReset" class="btn btn-danger">预览删区重置</button>
-        </div>
-      </section>
-
-      <section class="panel-section history-section">
-        <div class="section-head"><h2>该区块历史版本</h2></div>
-        <div id="chunkHistoryList" class="history-list">
-          <div class="muted">未选择区块</div>
-        </div>
-      </section>
-    </aside>
-  </main>
-
-  <!-- Confirmation Modal -->
-  <div id="modalBackdrop" class="modal-backdrop" hidden>
-    <div class="modal">
-      <h3 id="modalTitle">确认操作</h3>
-      <div id="modalBody" class="modal-body"></div>
-      <div class="modal-actions">
-        <button id="modalCancel" class="btn">取消</button>
-        <button id="modalConfirm" class="btn btn-danger">确认执行</button>
-      </div>
-    </div>
-  </div>
-
-  <div id="toast" class="toast" hidden></div>
-  <script src="/app.js"></script>
-</body>
+      </form>
+    </dialog>
+    <div id="toast" role="status" hidden></div>
+    <script src="/app.js"></script>
+  </body>
 </html>
