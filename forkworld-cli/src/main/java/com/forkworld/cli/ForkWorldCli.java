@@ -1,6 +1,7 @@
 package com.forkworld.cli;
 
 import com.forkworld.core.engine.ForkWorldRepository;
+import com.forkworld.core.render.MaterialScanner;
 import com.forkworld.core.model.BackupOptions;
 import com.forkworld.core.model.BackupResult;
 import com.forkworld.core.model.BranchInfo;
@@ -71,6 +72,14 @@ public final class ForkWorldCli {
             case "stats" -> cmdStats(parsed);
             case "tag" -> cmdTag(parsed);
             case "retain" -> cmdRetain(parsed);
+            case "palette" -> {
+                Path output = Path.of(parsed.option("out", MaterialScanner.FILE));
+                var palette = MaterialScanner.generate(Path.of(parsed.requireOption("mods")), output,
+                        Integer.parseInt(parsed.option("delay-ms", "20")));
+                System.out.printf("Sampled %d colors from %d block definitions: %s%n",
+                        palette.colors().size(), palette.definitions(), output);
+                yield 0;
+            }
             case "web" -> cmdWeb(parsed);
             default -> {
                 System.err.println("Unknown command: " + cmd);
@@ -384,6 +393,7 @@ public final class ForkWorldCli {
                   delete  --repo <db> <ref>
                   gc      --repo <db> [--delete <ref>] [--vacuum]
                   stats   --repo <db>
+                  palette --mods <jar-or-directory> [--out terrain-palette.json] [--delay-ms 20]
                   web     --repo <db> [--host 127.0.0.1] [--port 8765] [--token <secret>]
                 """);
     }
