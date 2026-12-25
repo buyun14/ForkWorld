@@ -101,9 +101,7 @@
       $('selectRefA').value = state.refA;
     }
     if (state.refA) {
-      await loadDimensions();
-      await loadChunks();
-      await loadDiffSummary();
+      await refreshMap();
     }
   }
 
@@ -135,8 +133,7 @@
         state.refA = String(t.snapshotId);
         $('selectRefA').value = state.refA;
         renderTimeline();
-        loadChunks();
-        loadDiffSummary();
+        refreshMap().catch(e => toast(e.message));
       };
       tEl.appendChild(sp);
     }
@@ -188,15 +185,13 @@
         ev.stopPropagation();
         state.refA = String(s.id);
         $('selectRefA').value = state.refA;
-        state.tileImages.clear();
         renderTimeline();
-        loadDimensions().then(() => { loadChunks(); loadDiffSummary(); });
+        refreshMap().catch(e => toast(e.message));
       };
       card.querySelector('[data-act="setB"]').onclick = (ev) => {
         ev.stopPropagation();
         state.refB = String(s.id);
         $('selectRefB').value = state.refB;
-        state.tileImages.clear();
         renderTimeline();
         loadChunks();
         loadDiffSummary();
@@ -214,9 +209,21 @@
     }
   }
 
+  let dimensionEpoch = 0;
+  async function refreshMap() {
+    const epoch = ++dimensionEpoch;
+    chunkRequest?.abort();
+    atlas.epoch++;
+    $('atlasExport').disabled = true;
+    if (!await loadDimensions() || epoch !== dimensionEpoch) return;
+    await Promise.all([loadChunks(), loadDiffSummary()]);
+  }
+
   async function loadDimensions() {
+    const ref = state.refA;
     if (!state.refA) return;
     const dims = await api(`/api/map/dimensions?ref=${encodeURIComponent(state.refA)}`);
+    if (ref !== state.refA) return false;
     state.dimensions = dims;
     const sel = $('selectDim');
     const prev = state.dim;
@@ -231,7 +238,18 @@
       state.dim = dims[0].dimension;
       sel.value = state.dim;
       centerViewOnDim(dims[0]);
+    } else {
+      state.dim = '';
+      state.index = overview = null;
+      state.chunks = [];
+      state.selectedRect = null;
+      $('mapLoading').hidden = true;
+      cancelTilesOutside();
+      updateLegend();
+      draw();
+      return false;
     }
+    return true;
   }
 
   function centerViewOnDim(d) {
@@ -245,14 +263,22 @@
     state.pxPerChunk = Math.max(0.02, Math.min(24, Math.min(w / spanX, h / spanZ) * 0.85));
   }
 
+  let chunkRequest;
   async function loadChunks() {
+    chunkRequest?.abort();
     if (!state.refA || !state.dim) return;
+    const request = chunkRequest = new AbortController();
+    state.chunks = [];
+    state.index = overview = null;
     loadAtlas().catch(e=>toast(e.message));
     $('mapLoading').hidden = false;
     try {
       const cmp = state.refB ? `&compare=${encodeURIComponent(state.refB)}` : '';
-      const data = await api(`/api/map/chunks?ref=${encodeURIComponent(state.refA)}&dim=${encodeURIComponent(state.dim)}${cmp}`);
+      const data = await api(`/api/map/chunks?ref=${encodeURIComponent(state.refA)}&dim=${encodeURIComponent(state.dim)}${cmp}`, {signal: request.signal});
+      if (request.signal.aborted) return;
       state.chunks = data.chunks || [];
+      state.index = regionIndex(state.chunks);
+      overview = null;
       let maxSz = 1, minTs = Infinity, maxTs = 0;
       for (const c of state.chunks) {
         if (c[2] > maxSz) maxSz = c[2];
@@ -262,21 +288,24 @@
       state.chunkMaxSize = maxSz;
       state.minTs = isFinite(minTs) ? minTs : 0;
       state.maxTs = maxTs || 1;
-      state.tileImages.clear();
       updateLegend();
       draw();
+    } catch (err) {
+      if (!request.signal.aborted) toast(err.message);
     } finally {
-      $('mapLoading').hidden = true;
+      if (request === chunkRequest) $('mapLoading').hidden = true;
     }
   }
 
   async function loadDiffSummary() {
+    const {refA, refB} = state;
     const el = $('diffSummary');
     if (!state.refA || !state.refB || state.refA === state.refB) {
       el.textContent = '选择两个不同快照查看全维度与 Mod 差异。';
       return;
     }
     const d = await api(`/api/diff?a=${encodeURIComponent(state.refA)}&b=${encodeURIComponent(state.refB)}`);
+    if (refA !== state.refA || refB !== state.refB) return;
     const dims = Object.entries(d.chunkDiffsByDimension || {});
     let txt = dims.length === 0 ? '区块无变化' : dims.map(([k, v]) => `${k}: +${v.added} ~${v.modified} -${v.deleted}`).join('\n');
     txt += `\n文件: +${d.addedFiles.length} ~${d.modifiedFiles.length} -${d.deletedFiles.length}`;
@@ -326,30 +355,95 @@
     return [state.camX + (sx - w / 2) / state.pxPerChunk, state.camZ + (sy - h / 2) / state.pxPerChunk];
   }
 
+  // Query only intersecting 32x32 regions. For very wide views walk occupied
+  // buckets instead of probing millions of empty coordinates across distant bases.
+  function regionIndex(rows) {
+    const buckets = new Map();
+    for (const row of rows) {
+      const x = Math.floor(row[0] / 32), z = Math.floor(row[1] / 32);
+      const key = x + ',' + z;
+      let bucket = buckets.get(key);
+      if (!bucket) buckets.set(key, bucket = {x, z, rows: []});
+      bucket.rows.push(row);
+    }
+    return buckets;
+  }
+
+  function visible(index, ox, oz, w, h, ppc, visit) {
+    if (!index?.size) return;
+    const left = Math.floor((-ox / ppc - 1) / 32), top = Math.floor((-oz / ppc - 1) / 32);
+    const right = Math.floor((w - ox) / ppc / 32), bottom = Math.floor((h - oz) / ppc / 32);
+    if ((right-left+1)*(bottom-top+1) >= index.size) {
+      for (const b of index.values()) {
+        if (b.x >= left && b.x <= right && b.z >= top && b.z <= bottom) b.rows.forEach(visit);
+      }
+    } else {
+      for (let x=left; x<=right; x++) {
+        for (let z=top; z<=bottom; z++) index.get(x + ',' + z)?.rows.forEach(visit);
+      }
+    }
+  }
+
+  // A single padded overview bitmap amortizes subpixel draws while panning.
+  // Keep inspection and selection in exact chunk coordinates at every scale.
+  let overview;
+  function drawBase(w, h, ppc) {
+    const ox = w / 2 - state.camX * ppc, oz = h / 2 - state.camZ * ppc;
+    const size = Math.max(1, ppc > 3 ? ppc - 0.3 : ppc);
+    function paint(target, x0, z0, width, height) {
+      const scale = Math.max(1, Math.min(state.chunkMaxSize, 131072));
+      visible(state.index, x0, z0, width, height, ppc, c => {
+        const sx = x0 + c[0]*ppc, sy = z0 + c[1]*ppc;
+        if (sx + size < 0 || sy + size < 0 || sx > width || sy > height) return;
+        if (state.mode === 'diff') {
+          target.fillStyle = c[4] === 1 ? '#22c55e' : c[4] === 2 ? '#f59e0b' : c[4] === 3 ? '#ef4444' : '#2b3648';
+        } else if (state.mode === 'heatmap') {
+          const ratio = c[2] / scale;
+          target.fillStyle = ratio < 0.25 ? '#1e3a8a' : ratio < 0.5 ? '#06b6d4' : ratio < 0.78 ? '#f59e0b' : '#ef4444';
+        } else {
+          target.fillStyle = '#2563eb';
+        }
+        target.fillRect(sx, sy, size, size);
+      });
+    }
+    const margin = 160;
+    if (ppc >= 2 || (w+2*margin)*(h+2*margin) > 8000000) {
+      paint(ctx, ox, oz, w, h);
+      return;
+    }
+    if (!overview || overview.mode !== state.mode || overview.ppc !== ppc ||
+        overview.w !== w || overview.h !== h ||
+        Math.abs(overview.ox-ox) > margin || Math.abs(overview.oz-oz) > margin) {
+      const image = overview?.image || document.createElement('canvas');
+      image.width = w+2*margin;
+      image.height = h+2*margin;
+      paint(image.getContext('2d'), ox+margin, oz+margin, image.width, image.height);
+      overview = {mode: state.mode, ppc, ox, oz, w, h, image};
+    }
+    ctx.drawImage(overview.image, ox-overview.ox-margin, oz-overview.oz-margin);
+  }
+
+  let framePending = false;
   function draw() {
+    if (framePending) return;
+    framePending = true;
+    requestAnimationFrame(() => {
+      framePending = false;
+      renderFrame();
+    });
+  }
+
+  function renderFrame() {
     const w = canvas.clientWidth, h = canvas.clientHeight;
     ctx.fillStyle = '#070a10';
     ctx.fillRect(0, 0, w, h);
 
     const ppc = state.pxPerChunk;
-    const drawSize = Math.max(1, ppc > 3 ? ppc - 0.3 : ppc);
-
+    if (state.mode !== 'terrain') cancelTilesOutside();
     if (state.mode === 'terrain') {
       drawTerrainTiles(w, h, ppc);
     } else {
-      for (const c of state.chunks) {
-        const [sx, sy] = worldToScreen(c[0], c[1]);
-        if (sx + ppc < 0 || sy + ppc < 0 || sx > w || sy > h) continue;
-        if (state.mode === 'diff') {
-          ctx.fillStyle = c[4] === 1 ? '#22c55e' : c[4] === 2 ? '#f59e0b' : c[4] === 3 ? '#ef4444' : '#2b3648';
-        } else if (state.mode === 'heatmap') {
-          const ratio = Math.min(1, c[2] / Math.max(1, Math.min(state.chunkMaxSize, 131072)));
-          ctx.fillStyle = ratio < 0.25 ? '#1e3a8a' : ratio < 0.5 ? '#06b6d4' : ratio < 0.78 ? '#f59e0b' : '#ef4444';
-        } else {
-          ctx.fillStyle = '#2563eb';
-        }
-        ctx.fillRect(sx, sy, drawSize, drawSize);
-      }
+      drawBase(w, h, ppc);
       // Draw subtle region grid (32x32 chunks) when zoomed reasonably
       if (ppc >= 1.5) {
         const [minX, minZ] = screenToWorld(0, 0);
@@ -398,6 +492,15 @@
     }
   }
 
+  function cancelTilesOutside(keep = () => false) {
+    for (const [key, entry] of state.tileImages) {
+      if (!entry.loaded && !keep(entry)) {
+        state.tileImages.delete(key);
+        entry.img.removeAttribute('src');
+      }
+    }
+  }
+
   function drawTerrainTiles(w, h, ppc) {
     if (!state.refA || !state.dim) return;
     const [minX, minZ] = screenToWorld(0, 0);
@@ -408,6 +511,7 @@
     const tMaxZ = Math.floor(maxZ / 16);
     const maxTiles = 64;
     if ((tMaxX - tMinX + 1) * (tMaxZ - tMinZ + 1) > maxTiles) {
+      cancelTilesOutside();
       ctx.fillStyle = '#94a3b8';
       ctx.font = '13px system-ui';
       ctx.fillText('请放大地图（滚轮向上）以加载真实地形瓦片...', w / 2 - 140, h / 2);
@@ -416,21 +520,35 @@
 
     ctx.imageSmoothingEnabled = false;
     // Atlas supplies its own overlay. Render the newer snapshot underneath, even when A is older.
-    const comparing=atlas.rows.length>0 && $('atlasVisible').checked;
+    const comparing=atlas.compared && $('atlasVisible').checked;
     const ref=comparing ? Math.max(+state.refA,+state.refB) : state.refA;
     const cmp = !comparing && state.refB ? `&compare=${encodeURIComponent(state.refB)}` : '';
+    const layer = `${ref}|${cmp}|${state.dim}`;
+    cancelTilesOutside(e => e.layer === layer && e.tx >= tMinX && e.tx <= tMaxX && e.tz >= tMinZ && e.tz <= tMaxZ);
     for (let tz = tMinZ; tz <= tMaxZ; tz++) {
       for (let tx = tMinX; tx <= tMaxX; tx++) {
-        const key = `${ref}|${cmp}|${state.dim}|${tx}|${tz}`;
+        const key = `${layer}|${tx}|${tz}`;
         let entry = state.tileImages.get(key);
         if (!entry) {
           const img = new Image();
-          entry = { img, loaded: false };
-          state.tileImages.set(key, entry);
-          img.onload = () => { entry.loaded = true; draw(); };
+          entry = { img, loaded: false, layer, tx, tz };
+          if (state.tileImages.size >= 128) {
+            const oldest = state.tileImages.keys().next().value;
+            const old = state.tileImages.get(oldest);
+            state.tileImages.delete(oldest);
+            if (!old.loaded) old.img.removeAttribute('src');
+          }
+          img.onload = () => {
+            if (state.tileImages.get(key) === entry) { entry.loaded = true; draw(); }
+          };
+          img.onerror = () => {
+            if (state.tileImages.get(key) === entry) state.tileImages.delete(key);
+          };
           img.src = `/api/map/tile?ref=${encodeURIComponent(ref)}&dim=${encodeURIComponent(state.dim)}&tx=${tx}&tz=${tz}${cmp}` +
             (urlToken ? `&token=${encodeURIComponent(urlToken)}` : '');
         }
+        state.tileImages.delete(key);
+        state.tileImages.set(key, entry);
         const [sx, sy] = worldToScreen(tx * 16, tz * 16);
         const size = 16 * ppc;
         if (entry.loaded) {
@@ -474,6 +592,7 @@
 
     // History timeline
     const hist = await api(`/api/map/chunk-history?dim=${encodeURIComponent(state.dim)}&x=${cx}&z=${cz}`);
+    if (state.selectedRect !== rect) return;
     const hEl = $('chunkHistoryList');
     if (!hist.length) {
       hEl.innerHTML = '<div class="muted">暂无变更记录</div>';
@@ -528,8 +647,8 @@
       ctx.fillStyle=atlasColors[k];
       ctx.fillRect(a,b,Math.max(1,ppc),Math.max(1,ppc));
     }
-    for (const [x,z,k] of atlas.rows) dot(x,z,k);
-    for (const [x,z] of atlas.activity) dot(x,z,7);
+    visible(atlas.index,ox,oz,w,h,ppc, ([x,z,k]) => dot(x,z,k));
+    visible(atlas.activityIndex,ox,oz,w,h,ppc, ([x,z]) => dot(x,z,7));
     ctx.globalAlpha=1;
     ctx.lineWidth=2;
     for (const rule of atlas.rules) {
@@ -562,7 +681,7 @@
       $('selectionInfo').textContent='点击区块或按 Shift 拖拽框选';
       $('previewSection').hidden=true;
     }
-    Object.assign(atlas,{rows:[],activity:[],rules:[],dim});
+    Object.assign(atlas,{rows:[],activity:[],rules:[],dim,index:null,activityIndex:null,compared:false});
     $('atlasRules').replaceChildren();
     $('atlasExport').disabled=true;
     $('atlasSummary').textContent='选择两个快照，按时间从早到晚分析。';
@@ -570,6 +689,7 @@
     const layers=await api('/api/atlas/layers?dim='+encodeURIComponent(dim));
     if (epoch!==atlas.epoch) return;
     Object.assign(atlas,layers);
+    atlas.activityIndex=regionIndex(atlas.activity);
     for (const rule of atlas.rules) {
       const r=rule.zone;
       const row=document.createElement('div'), focus=document.createElement('button'), del=document.createElement('button');
@@ -609,7 +729,7 @@
       const {from,to}=atlasRefs();
       $('atlasCompare').disabled=true; $('atlasExport').disabled=true;
       $('atlasSummary').textContent='正在分析地形与建设记录…';
-      const report=await api('/api/atlas/compare?dim='+encodeURIComponent(state.dim)+'&from='+from+'&to='+to);
+      const report=await api('/api/atlas/compare?sparse=1&dim='+encodeURIComponent(state.dim)+'&from='+from+'&to='+to);
       if (epoch!==atlas.epoch) return;
       atlas.rows=report.rows;
       const counts=Array(9).fill(0);
@@ -620,6 +740,8 @@
         if (k===5 && !protect.some(r=>covers(r.zone,x,z)) && trim.some(r=>covers(r.zone,x,z))) row[2]=8;
         counts[row[2]]++;
       }
+      atlas.index=regionIndex(atlas.rows);
+      atlas.compared=true;
       $('atlasVisible').checked=true;
       $('atlasSummary').textContent='#'+from+' → #'+to+' · 蓝色方块编码相同 '+counts[1]+' · 紫色编码变化 '+counts[2]+
         '\n橙色初筛 '+(counts[5]+counts[8])+' · 红色拟排除 '+counts[8]+' · 解析异常 '+counts[6];
@@ -651,14 +773,11 @@
   };
   $('selectRefA').onchange = (e) => {
     state.refA = e.target.value;
-    state.tileImages.clear();
     renderTimeline();
-    loadChunks();
-    loadDiffSummary();
+    refreshMap().catch(e => toast(e.message));
   };
   $('selectRefB').onchange = (e) => {
     state.refB = e.target.value;
-    state.tileImages.clear();
     renderTimeline();
     loadChunks();
     loadDiffSummary();
@@ -797,8 +916,14 @@
   });
   canvas.addEventListener('wheel', e => {
     e.preventDefault();
+    const bounds = canvas.getBoundingClientRect();
+    const x = e.clientX - bounds.left, y = e.clientY - bounds.top;
+    const [wx,wz] = screenToWorld(x,y);
     const factor = e.deltaY < 0 ? 1.25 : 0.8;
     state.pxPerChunk = Math.max(0.02, Math.min(40, state.pxPerChunk * factor));
+    const [afterX,afterZ] = screenToWorld(x,y);
+    state.camX += wx-afterX;
+    state.camZ += wz-afterZ;
     draw();
   }, { passive: false });
 
