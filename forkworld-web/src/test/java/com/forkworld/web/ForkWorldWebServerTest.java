@@ -19,6 +19,27 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class ForkWorldWebServerTest {
 
+    @Test void gzipNegotiation() {
+        assertTrue(ForkWorldWebServer.acceptsGzip("br, GZip;q=0.8"));
+        assertFalse(ForkWorldWebServer.acceptsGzip("gzip;q=0, br"));
+        assertFalse(ForkWorldWebServer.acceptsGzip("xgzip"));
+        assertFalse(ForkWorldWebServer.acceptsGzip(null));
+    }
+
+    @Test void cacheEvictsAndRetriesFailures() throws Exception {
+        var cache = new ResponseCache();
+        cache.configure(4);
+        var value = cache.get("a", () -> new byte[3]);
+        assertSame(value, cache.get("a", () -> fail("unexpected reload")));
+        cache.get("b", () -> new byte[2]);
+        assertNotSame(value, cache.get("a", () -> new byte[3]));
+        assertThrows(java.io.IOException.class, () -> cache.get("fail", () -> { throw new java.io.IOException(); }));
+        assertSame(value, cache.get("fail", () -> value));
+        cache.configure(0);
+        assertNotSame(value, cache.get("fail", () -> new byte[3]));
+        assertEquals(0L, cache.stats().get("bytes"));
+    }
+
     @Test
     void authAndCoreEndpointsWork(@TempDir Path tmp) throws Exception {
         Path world = tmp.resolve("world");

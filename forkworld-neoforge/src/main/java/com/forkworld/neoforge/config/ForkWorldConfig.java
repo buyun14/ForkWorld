@@ -23,6 +23,7 @@ public final class ForkWorldConfig {
     // Web UI
     public static final ModConfigSpec.BooleanValue WEB_ENABLED;
     public static final ModConfigSpec.ConfigValue<String> WEB_BIND_HOST;
+    public static final ModConfigSpec.IntValue WEB_CACHE_MIB;
     public static final ModConfigSpec.IntValue WEB_PORT;
     public static final ModConfigSpec.ConfigValue<String> WEB_TOKEN;
 
@@ -87,6 +88,9 @@ public final class ForkWorldConfig {
         WEB_BIND_HOST = b
                 .comment("Bind address for the Web UI. Defaults to 127.0.0.1 for safety; set 0.0.0.0 behind a firewall/proxy if needed.")
                 .define("webBindHost", "127.0.0.1");
+        WEB_CACHE_MIB = b.comment("Estimated Web cache budget in MiB, 0 disables retention. Applies on restart.",
+                        "7/8 snapshot indexes, 1/8 map JSON and PNG payloads. Excludes temporary request allocations.")
+                .defineInRange("webCacheMiB", 384, 0, 4096);
         WEB_PORT = b
                 .comment("TCP port for the embedded Web UI.")
                 .defineInRange("webPort", 8765, 1024, 65535);

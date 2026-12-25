@@ -6,8 +6,6 @@ import com.forkworld.core.model.ChunkDiffEntry;
 import com.forkworld.core.model.ChunkHistoryEntry;
 import com.forkworld.core.model.ChunkPayload;
 import com.forkworld.core.model.ChunkSummary;
-import com.forkworld.core.model.DiffResult;
-import com.forkworld.core.model.DimensionInfo;
 import com.forkworld.core.model.GcStats;
 import com.forkworld.core.model.RepositoryStats;
 import com.forkworld.core.model.RestoreResult;
@@ -33,9 +31,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.io.ByteArrayOutputStream;
+import java.util.zip.GZIPOutputStream;
+import java.util.HexFormat;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,7 +51,9 @@ public final class ForkWorldWebServer implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger("ForkWorld-Web");
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
     private static final String COOKIE_NAME = "forkworld_token";
-    private static final int TILE_CACHE_CAPACITY = 256;
+    private final ResponseCache responses = new ResponseCache();
+    private final java.util.concurrent.atomic.LongAdder requests = new java.util.concurrent.atomic.LongAdder();
+    private final java.util.concurrent.atomic.LongAdder elapsed = new java.util.concurrent.atomic.LongAdder();
 
     private final ForkWorldRepository repository;
     private final WebServerBridge bridge;
@@ -59,7 +61,6 @@ public final class ForkWorldWebServer implements AutoCloseable {
     private final String bindHost;
     private final int requestedPort;
     private final String token;
-    private final Map<String, byte[]> tileCache;
     private HttpServer server;
 
     public ForkWorldWebServer(ForkWorldRepository repository, WebServerBridge bridge,
@@ -70,12 +71,13 @@ public final class ForkWorldWebServer implements AutoCloseable {
         this.bindHost = (bindHost == null || bindHost.isBlank()) ? "127.0.0.1" : bindHost.trim();
         this.requestedPort = port;
         this.token = (configuredToken == null || configuredToken.isBlank()) ? generateToken() : configuredToken.trim();
-        this.tileCache = Collections.synchronizedMap(new LinkedHashMap<>(128, 0.75f, true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<String, byte[]> eldest) {
-                return size() > TILE_CACHE_CAPACITY;
-            }
-        });
+        configureCache(384);
+    }
+
+    public void configureCache(int mib) {
+        if (mib < 0) throw new IllegalArgumentException("Negative cache budget");
+        repository.setViewCacheMiB(mib - mib / 8);
+        responses.configure((long) (mib / 8) << 20);
     }
 
     public static String generateToken() {
@@ -111,19 +113,22 @@ public final class ForkWorldWebServer implements AutoCloseable {
     }
 
     public void clearTileCache() {
-        tileCache.clear();
+        responses.clear();
     }
 
     @Override
     public synchronized void close() {
         if (server != null) {
             server.stop(1);
+            responses.clear();
+            repository.setViewCacheMiB(0);
             server = null;
             LOGGER.info("ForkWorld Web UI stopped.");
         }
     }
 
     private void handleRequest(HttpExchange ex) throws IOException {
+        long started = System.nanoTime();
         String path = ex.getRequestURI().getPath();
         String method = ex.getRequestMethod();
         Map<String, String> query = parseQuery(ex.getRequestURI().getRawQuery());
@@ -157,6 +162,8 @@ public final class ForkWorldWebServer implements AutoCloseable {
             LOGGER.warn("Web API error on {} {}: {}", method, path, e.getMessage());
             sendJson(ex, 500, Map.of("error", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
         } finally {
+            requests.increment();
+            elapsed.add(System.nanoTime() - started);
             ex.close();
         }
     }
@@ -209,6 +216,8 @@ public final class ForkWorldWebServer implements AutoCloseable {
             out.put("onlineServer", bridge != null && bridge.isOnlineServer());
             out.put("repoPath", repository.dbPath().toString());
             out.put("stats", stats);
+            out.put("webPerformance", Map.of("requests", requests.sum(),
+                    "elapsedMillis", elapsed.sum() / 1_000_000, "cache", responses.stats()));
             out.put("compressionPercent", Math.round(stats.compressionRatio() * 1000.0) / 10.0);
             out.put("branches", repository.listBranches());
             out.put("tags", repository.listTags());
@@ -290,15 +299,17 @@ public final class ForkWorldWebServer implements AutoCloseable {
         if ("GET".equals(method) && path.equals("/api/diff")) {
             String a = requireParam(q, "a");
             String b = requireParam(q, "b");
-            DiffResult diff = repository.diff(a, b);
-            sendJson(ex, 200, diff);
+            String from = stableId(a), to = stableId(b);
+            sendJsonBytes(ex, responses.get(List.of("diff", from, to),
+                    () -> jsonBytes(repository.diff(from, to))));
             return;
         }
 
         if ("GET".equals(method) && path.equals("/api/map/dimensions")) {
             String ref = requireParam(q, "ref");
-            List<DimensionInfo> dims = repository.listDimensions(ref);
-            sendJson(ex, 200, dims);
+            String id = stableId(ref);
+            sendJsonBytes(ex, responses.get(List.of("dimensions", id),
+                    () -> jsonBytes(repository.listDimensions(id))));
             return;
         }
 
@@ -306,29 +317,35 @@ public final class ForkWorldWebServer implements AutoCloseable {
             String ref = requireParam(q, "ref");
             String dim = requireParam(q, "dim");
             String compare = q.get("compare");
-            if (compare != null && !compare.isBlank() && !compare.equals(ref)) {
-                List<ChunkDiffEntry> entries = repository.diffDimensionChunks(ref, compare, dim);
-                List<int[]> compact = new ArrayList<>(entries.size());
-                // [x, z, size, ts, statusCode] (0=unchanged, 1=added, 2=modified, 3=deleted)
-                for (ChunkDiffEntry e : entries) {
-                    int code = switch (e.status()) {
-                        case ADDED -> 1;
-                        case MODIFIED -> 2;
-                        case DELETED -> 3;
-                        default -> 0;
-                    };
-                    compact.add(new int[]{e.chunkX(), e.chunkZ(), Math.max(e.rawSizeB(), e.rawSizeA()),
-                            Math.max(e.timestampB(), e.timestampA()), code});
+            String first = stableId(ref);
+            String second = compare == null || compare.isBlank() ? "" : stableId(compare);
+            var key = List.of("chunks", first, second, dim, ref, compare == null ? "" : compare);
+            byte[] json = responses.get(key, () -> {
+                if (compare != null && !compare.isBlank() && !compare.equals(ref)) {
+                    List<ChunkDiffEntry> entries = repository.diffDimensionChunks(first, second, dim);
+                    List<int[]> compact = new ArrayList<>(entries.size());
+                    // [x, z, size, ts, statusCode] (0=unchanged, 1=added, 2=modified, 3=deleted)
+                    for (ChunkDiffEntry e : entries) {
+                        int code = switch (e.status()) {
+                            case ADDED -> 1;
+                            case MODIFIED -> 2;
+                            case DELETED -> 3;
+                            default -> 0;
+                        };
+                        compact.add(new int[]{e.chunkX(), e.chunkZ(), Math.max(e.rawSizeB(), e.rawSizeA()),
+                                Math.max(e.timestampB(), e.timestampA()), code});
+                    }
+                    return jsonBytes(Map.of("mode", "diff", "ref", ref, "compare", compare, "dim", dim, "chunks", compact));
+                } else {
+                    List<ChunkSummary> list = repository.listRegionChunks(first, dim);
+                    List<int[]> compact = new ArrayList<>(list.size());
+                    for (ChunkSummary c : list) {
+                        compact.add(new int[]{c.chunkX(), c.chunkZ(), c.rawSize(), c.timestamp(), 0});
+                    }
+                    return jsonBytes(Map.of("mode", "single", "ref", ref, "dim", dim, "chunks", compact));
                 }
-                sendJson(ex, 200, Map.of("mode", "diff", "ref", ref, "compare", compare, "dim", dim, "chunks", compact));
-            } else {
-                List<ChunkSummary> list = repository.listRegionChunks(ref, dim);
-                List<int[]> compact = new ArrayList<>(list.size());
-                for (ChunkSummary c : list) {
-                    compact.add(new int[]{c.chunkX(), c.chunkZ(), c.rawSize(), c.timestamp(), 0});
-                }
-                sendJson(ex, 200, Map.of("mode", "single", "ref", ref, "dim", dim, "chunks", compact));
-            }
+            });
+            sendJsonBytes(ex, json);
             return;
         }
 
@@ -340,25 +357,15 @@ public final class ForkWorldWebServer implements AutoCloseable {
             String compare = q.get("compare");
             boolean isNether = dim.contains("nether");
 
-            String cacheKey = ref + "|" + (compare == null ? "" : compare) + "|" + dim + "|" + tx + "|" + tz;
-            byte[] png = tileCache.get(cacheKey);
-            if (png == null) {
-                Map<Long, byte[]> nbts = repository.readTileChunkNbts(ref, dim, tx, tz);
-                Map<Long, ChunkDiffEntry.DiffStatus> diffOverlay = null;
-                if (compare != null && !compare.isBlank() && !compare.equals(ref)) {
-                    diffOverlay = new HashMap<>();
-                    List<ChunkDiffEntry> diffs = repository.diffDimensionChunks(ref, compare, dim);
-                    int minX = tx * 16, maxX = minX + 15, minZ = tz * 16, maxZ = minZ + 15;
-                    for (ChunkDiffEntry d : diffs) {
-                        if (d.chunkX() >= minX && d.chunkX() <= maxX && d.chunkZ() >= minZ && d.chunkZ() <= maxZ
-                                && d.status() != ChunkDiffEntry.DiffStatus.UNCHANGED) {
-                            diffOverlay.put(ChunkTopDownRenderer.packKey(d.chunkX(), d.chunkZ()), d.status());
-                        }
-                    }
-                }
-                png = ChunkTopDownRenderer.renderTilePng(tx, tz, nbts, isNether, diffOverlay);
-                tileCache.put(cacheKey, png);
-            }
+            String first = stableId(ref);
+            String second = compare == null || compare.isBlank() ? "" : stableId(compare);
+            var key = List.of("tile", first, second, dim, tx, tz);
+            byte[] png = responses.get(key, () -> {
+                var nbts = repository.readTileChunkNbts(first, dim, tx, tz);
+                var overlay = second.isEmpty() || second.equals(first) ? null
+                        : repository.tileChanges(first, second, dim, tx, tz);
+                return ChunkTopDownRenderer.renderTilePng(tx, tz, nbts, isNether, overlay);
+            });
             sendBytes(ex, 200, "image/png", png);
             return;
         }
@@ -397,7 +404,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
 
         if ("POST".equals(method) && path.equals("/api/actions/gc")) {
             GcStats gc = repository.gc(false);
-            tileCache.clear();
+            responses.clear();
             sendJson(ex, 200, gc);
             return;
         }
@@ -435,7 +442,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
             JsonObject body = readJsonBody(ex);
             if (body.has("confirmToken") && !body.get("confirmToken").getAsString().isBlank()) {
                 WebServerBridge.HotOpResult res = bridge.executeChunkRestore(body.get("confirmToken").getAsString());
-                tileCache.clear();
+                responses.clear();
                 sendJson(ex, 200, res);
             } else {
                 WebServerBridge.HotOpPreview preview = bridge.previewChunkRestore(
@@ -459,7 +466,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
             JsonObject body = readJsonBody(ex);
             if (body.has("confirmToken") && !body.get("confirmToken").getAsString().isBlank()) {
                 WebServerBridge.HotOpResult res = bridge.executeChunkReset(body.get("confirmToken").getAsString());
-                tileCache.clear();
+                responses.clear();
                 sendJson(ex, 200, res);
             } else {
                 WebServerBridge.HotOpPreview preview = bridge.previewChunkReset(
@@ -519,9 +526,52 @@ public final class ForkWorldWebServer implements AutoCloseable {
         return GSON.fromJson(new String(raw, StandardCharsets.UTF_8), JsonObject.class);
     }
 
+    // Resolve movable branch/tag names before cache lookup. Deleted snapshots must still fail.
+    private String stableId(String ref) throws IOException {
+        return Long.toString(repository.resolveSnapshotInfo(ref).id());
+    }
+
+    private static byte[] jsonBytes(Object obj) {
+        return GSON.toJson(obj).getBytes(StandardCharsets.UTF_8);
+    }
+
+    static boolean acceptsGzip(String header) {
+        if (header == null) return false;
+        for (String coding : header.split(",")) {
+            String[] parts = coding.trim().split(";");
+            if (!parts[0].trim().equalsIgnoreCase("gzip")) continue;
+            for (int i = 1; i < parts.length; i++) {
+                String param = parts[i].trim();
+                if (param.regionMatches(true, 0, "q=", 0, 2)) {
+                    try {
+                        double q = Double.parseDouble(param.substring(2));
+                        return q > 0 && q <= 1;
+                    } catch (NumberFormatException invalid) { return false; }
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
     private static void sendJson(HttpExchange ex, int status, Object obj) throws IOException {
-        byte[] bytes = GSON.toJson(obj).getBytes(StandardCharsets.UTF_8);
-        sendBytes(ex, status, "application/json; charset=utf-8", bytes);
+        if (status == 200) sendJsonBytes(ex, jsonBytes(obj));
+        else sendBytes(ex, status, "application/json; charset=utf-8", jsonBytes(obj));
+    }
+
+    private static void sendJsonBytes(HttpExchange ex, byte[] bytes) throws IOException {
+        ex.getResponseHeaders().set("Vary", "Accept-Encoding");
+        if (bytes.length >= 1024 && acceptsGzip(ex.getRequestHeaders().getFirst("Accept-Encoding"))) {
+            var out = new ByteArrayOutputStream();
+            try (var gzip = new GZIPOutputStream(out) {
+                { def.setLevel(java.util.zip.Deflater.BEST_SPEED); }
+            }) {
+                gzip.write(bytes);
+            }
+            bytes = out.toByteArray();
+            ex.getResponseHeaders().set("Content-Encoding", "gzip");
+        }
+        sendBytes(ex, 200, "application/json; charset=utf-8", bytes);
     }
 
     private static void sendBytes(HttpExchange ex, int status, String contentType, byte[] data) throws IOException {

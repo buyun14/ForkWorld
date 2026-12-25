@@ -185,6 +185,7 @@ public final class OnlineBackupCoordinator {
                 ForkWorldConfig.WEB_PORT.get(),
                 tok
         );
+        webServer.configureCache(ForkWorldConfig.WEB_CACHE_MIB.get());
         webServer.start();
         return webServer.accessUrl();
     }
