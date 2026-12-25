@@ -1,7 +1,6 @@
 package com.forkworld.neoforge.hot;
 
 import com.forkworld.core.engine.ForkWorldRepository;
-import com.forkworld.core.model.ChunkPayload;
 import com.forkworld.core.model.PendingOp;
 import com.forkworld.core.model.SnapshotInfo;
 import com.forkworld.neoforge.backup.DirtyRegionTracker;
@@ -33,16 +32,12 @@ import org.slf4j.LoggerFactory;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
-import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.EnumSet;
-import java.util.HexFormat;
 import java.util.List;
-import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
+import com.forkworld.web.Confirmations;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
@@ -56,19 +51,17 @@ import java.util.function.Supplier;
 public final class HotChunkService {
     private static final Logger LOGGER = LoggerFactory.getLogger("ForkWorld-HotOps");
     private static final long CONFIRM_TTL_MS = 60_000L;
-    private static final SecureRandom RNG = new SecureRandom();
 
     private record PendingConfirm(
-            String token,
             String opType, // "restore" or "reset"
             String ref,
             String dimension,
             int x1, int z1, int x2, int z2,
-            long expiresAtMillis
+            int available, List<int[]> missing
     ) {
     }
 
-    private final Map<String, PendingConfirm> pendingConfirms = new ConcurrentHashMap<>();
+    private final Confirmations<PendingConfirm> pendingConfirms = new Confirmations<>();
     private final Supplier<ForkWorldRepository> repoSupplier;
     private final PreOpBackupHook preOpBackupHook;
 
@@ -97,9 +90,12 @@ public final class HotChunkService {
             int rx1, int rz1, int rx2, int rz2) throws IOException {
         int x1 = Math.min(rx1, rx2), x2 = Math.max(rx1, rx2);
         int z1 = Math.min(rz1, rz2), z2 = Math.max(rz1, rz2);
-        int total = (x2 - x1 + 1) * (z2 - z1 + 1);
+        if (x1 < -1875000 || z1 < -1875000 || x2 >= 1875000 || z2 >= 1875000)
+            throw new IllegalArgumentException("Outside world bounds");
+        long area = (x2 - x1 + 1L) * (z2 - z1 + 1L);
+        int total = (int)Math.min(area, Integer.MAX_VALUE);
         int maxAllowed = ForkWorldConfig.MAX_HOT_CHUNKS_PER_OP.get();
-        if (total > maxAllowed) {
+        if (area > maxAllowed) {
             throw new IllegalArgumentException("Selection of " + total + " chunks exceeds maxHotChunksPerOp=" + maxAllowed);
         }
 
@@ -144,27 +140,28 @@ public final class HotChunkService {
             throw new IOException("Timed out inspecting loaded chunk state: " + e.getMessage(), e);
         }
 
-        cleanupExpired();
-        byte[] tokBytes = new byte[3];
-        RNG.nextBytes(tokBytes);
-        String token = HexFormat.of().formatHex(tokBytes);
-        pendingConfirms.put(token, new PendingConfirm(token, opType, resolvedRef, dimension, x1, z1, x2, z2,
-                System.currentTimeMillis() + CONFIRM_TTL_MS));
+        List<int[]> missing = resolvedRef == null ? List.of() :
+                repo.missingTerrain(resolvedRef, dimension, x1, z1, x2, z2);
+        int available = total - missing.size();
+        long expires = System.currentTimeMillis() + CONFIRM_TTL_MS;
+        String token = available == 0 ? "" : pendingConfirms.issue(opType, expires,
+                new PendingConfirm(opType, resolvedRef, dimension, x1, z1, x2, z2, available, missing));
 
         boolean autoBackup = ForkWorldConfig.HOT_OP_AUTO_BACKUP.get();
         String msg = "restore".equals(opType)
-                ? "Will hot-restore " + total + " chunk(s) in " + dimension + " from snapshot #" + resolvedRef + " (valid 60s)."
+                ? "Will hot-restore " + available + " chunk(s) in " + dimension + " from snapshot #" + resolvedRef + " (valid 60s)."
                 : "Will reset (delete & regenerate) " + total + " chunk(s) in " + dimension + " (valid 60s).";
         return new WebServerBridge.HotOpPreview(token, opType, dimension, x1, z1, x2, z2,
-                total, counts[0], counts[1], counts[2], affected, autoBackup, msg);
+                total, counts[0], counts[1], counts[2], affected, autoBackup, resolvedRef, expires, missing, msg);
     }
 
     public WebServerBridge.HotOpResult executeByToken(MinecraftServer server, String confirmToken) throws Exception {
-        cleanupExpired();
-        PendingConfirm pc = pendingConfirms.remove(confirmToken.trim().toLowerCase());
-        if (pc == null) {
-            throw new IllegalArgumentException("Invalid or expired confirmation token: " + confirmToken);
-        }
+        return executeByToken(server, confirmToken, null);
+    }
+
+    public WebServerBridge.HotOpResult executeByToken(MinecraftServer server, String confirmToken,
+                                                       String expected) throws Exception {
+        PendingConfirm pc = pendingConfirms.consume(confirmToken, expected);
         requireRepo().policies().checkHot(pc.dimension,pc.x1,pc.z1,pc.x2,pc.z2);
         if ("restore".equals(pc.opType)) {
             return executeRestore(server, pc);
@@ -183,21 +180,17 @@ public final class HotChunkService {
                     "before hot restore " + pc.dimension + " (" + pc.x1 + "," + pc.z1 + ")..(" + pc.x2 + "," + pc.z2 + ")");
         }
 
-        // 2. Evacuate affected players on main thread
+        // 2. Load raw chunk NBT payloads off-thread from SQLite CAS
+        List<ChunkToRestore> payloads = new ArrayList<>();
+        repo.loadTerrainSelection(pc.ref, pc.dimension, pc.x1, pc.z1, pc.x2, pc.z2, pc.missing,
+                (x,z,raw) -> payloads.add(new ChunkToRestore(x,z,readCompoundTag(raw))));
+
+        if (payloads.size() != pc.available || payloads.isEmpty())
+            throw new IllegalStateException("Source coverage changed. Preview again.");
+        repo.policies().checkHot(pc.dimension,pc.x1,pc.z1,pc.x2,pc.z2);
+        // 3. Evacuate affected players on main thread
         List<String> evacuated = evacuateOnMainThread(server, level, pc.x1, pc.z1, pc.x2, pc.z2,
                 "ForkWorld 正在热回滚目标区块，已将您暂时传送至出生点。");
-
-        // 3. Load raw chunk NBT payloads off-thread from SQLite CAS
-        List<ChunkToRestore> payloads = new ArrayList<>();
-        for (int cx = pc.x1; cx <= pc.x2; cx++) {
-            for (int cz = pc.z1; cz <= pc.z2; cz++) {
-                Optional<ChunkPayload> opt = repo.readChunkRawBytes(pc.ref, "region", pc.dimension, cx, cz);
-                if (opt.isPresent()) {
-                    CompoundTag tag = readCompoundTag(opt.get().rawNbt());
-                    payloads.add(new ChunkToRestore(cx, cz, tag));
-                }
-            }
-        }
 
         // 4. Apply restore on main thread (hot-swap loaded chunks; ChunkMap.write unloaded chunks)
         CompletableFuture<int[]> resultFuture = new CompletableFuture<>();
@@ -231,14 +224,17 @@ public final class HotChunkService {
                         hotSwapped++;
                     }
                 }
-                cache.chunkMap.synchronize(true);
-                resultFuture.complete(new int[]{applied, hotSwapped});
+                int[] result = {applied, hotSwapped};
+                cache.chunkMap.synchronize(true).whenComplete((ignored, error) -> {
+                    if (error == null) resultFuture.complete(result);
+                    else resultFuture.completeExceptionally(error);
+                });
             } catch (Throwable t) {
                 resultFuture.completeExceptionally(t);
             }
         });
 
-        int[] res = resultFuture.get(30, TimeUnit.SECONDS);
+        int[] res = resultFuture.get();
         String msg = String.format("Hot restored %d chunk(s) (%d loaded hot-swapped) from #%s in %s.",
                 res[0], res[1], pc.ref, pc.dimension);
         LOGGER.info("[ForkWorld] {}", msg);
@@ -290,6 +286,7 @@ public final class HotChunkService {
         }
 
         // 2. Evacuate affected players
+        requireRepo().policies().checkHot(pc.dimension,pc.x1,pc.z1,pc.x2,pc.z2);
         List<String> evacuated = evacuateOnMainThread(server, level, pc.x1, pc.z1, pc.x2, pc.z2,
                 "ForkWorld 正在重置目标区块，已将您暂时传送至出生点。");
 
@@ -312,16 +309,18 @@ public final class HotChunkService {
                         }
                     }
                 }
-                if (cleared > 0) {
-                    cache.chunkMap.synchronize(true);
-                }
-                resultFuture.complete(new int[]{cleared, deferred});
+                int[] result = {cleared, deferred};
+                if (cleared == 0) resultFuture.complete(result);
+                else cache.chunkMap.synchronize(true).whenComplete((ignored, error) -> {
+                    if (error == null) resultFuture.complete(result);
+                    else resultFuture.completeExceptionally(error);
+                });
             } catch (Throwable t) {
                 resultFuture.completeExceptionally(t);
             }
         });
 
-        int[] res = resultFuture.get(30, TimeUnit.SECONDS);
+        int[] res = resultFuture.get();
         String msg = res[1] == 0
                 ? String.format("Reset %d unloaded chunk(s) in %s; fresh terrain will regenerate on next visit.", res[0], pc.dimension)
                 : String.format("Reset %d unloaded chunk(s); queued %d currently loaded chunk(s) to clear on next server stop.", res[0], res[1]);
@@ -424,11 +423,6 @@ public final class HotChunkService {
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(raw))) {
             return NbtIo.read(in);
         }
-    }
-
-    private void cleanupExpired() {
-        long now = System.currentTimeMillis();
-        pendingConfirms.entrySet().removeIf(e -> e.getValue().expiresAtMillis < now);
     }
 
     private record ChunkToRestore(int cx, int cz, CompoundTag tag) {

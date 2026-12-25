@@ -485,6 +485,9 @@ public final class ForkWorldCommand {
                     pv.autoBackupEnabled() ? "开" : "关",
                     pv.affectedPlayers().isEmpty() ? "无" : pv.affectedPlayers()
             )).withStyle(ChatFormatting.YELLOW);
+            int available = pv.totalChunks() - pv.missing().size();
+            out.append(Component.literal("可恢复 " + available + "，缺失 " + pv.missing().size() + " 块保留现状。"));
+            if (available == 0) return out;
             out.append(ChatUi.button("确认执行", ChatFormatting.RED, "/forkworld confirm " + pv.token(),
                     "Token: " + pv.token() + " (60 秒内有效)"));
             return out;

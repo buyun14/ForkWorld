@@ -155,7 +155,7 @@ public final class OnlineBackupCoordinator {
             @Override
             public HotOpResult executeChunkRestore(String confirmToken) {
                 try {
-                    return hotChunkService.executeByToken(server, confirmToken);
+                    return hotChunkService.executeByToken(server, confirmToken, "restore");
                 } catch (Exception e) {
                     throw new RuntimeException(e.getMessage(), e);
                 }
@@ -173,7 +173,7 @@ public final class OnlineBackupCoordinator {
             @Override
             public HotOpResult executeChunkReset(String confirmToken) {
                 try {
-                    return hotChunkService.executeByToken(server, confirmToken);
+                    return hotChunkService.executeByToken(server, confirmToken, "reset");
                 } catch (Exception e) {
                     throw new RuntimeException(e.getMessage(), e);
                 }

@@ -22,6 +22,7 @@ public interface WebServerBridge {
             int forceLoadedChunks,
             List<String> affectedPlayers,
             boolean autoBackupEnabled,
+            String resolvedRef, long expiresAtMillis, List<int[]> missing,
             String message
     ) {
     }

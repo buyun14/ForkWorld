@@ -29,6 +29,41 @@ class AtlasTest {
         return new AnvilRegionReader.ChunkEntry(slot,2,100,bytes.toByteArray());
     }
 
+    @Test void sparseRestoreKeepsMissingSlots(@TempDir Path tmp) throws Exception {
+        Path world = tmp.resolve("world");
+        String dim = "minecraft:overworld";
+        var slots = new HashMap<Integer,AnvilRegionReader.ChunkEntry>();
+        for (int i=0; i<58; i++) {
+            int slot = (i/8)*32+i%8;
+            slots.put(slot,chunk(slot,0,"stone"));
+        }
+        AnvilRegionWriter.writeRegion(world.resolve("dimensions/minecraft/overworld/region/r.-1.0.mca"),slots);
+        try (var repo = ForkWorldRepository.open(tmp.resolve("test.db"))) {
+            repo.backup(world,BackupOptions.defaults("main","restore"),DirtyHint.empty(),EnvironmentManifest.unknown());
+            var missing = repo.missingTerrain("1",dim,-32,0,-25,7);
+            assertEquals(6,missing.size());
+            for (int i=0;i<6;i++) assertArrayEquals(new int[]{-30+i,7},missing.get(i));
+            assertEquals(64,repo.missingTerrain("1",dim,0,0,7,7).size());
+            var target = new HashMap<Integer,AnvilRegionReader.ChunkEntry>();
+            for (int i=0;i<64;i++) {
+                int slot = (i/8)*32+i%8;
+                target.put(slot,chunk(slot,0,"gold_block"));
+            }
+            var original = Map.copyOf(target);
+            repo.loadTerrainSelection("1",dim,-32,0,-25,7,missing,(x,z,raw) -> {
+                int slot = AnvilRegionReader.slotIndex(x,z);
+                target.put(slot,new AnvilRegionReader.ChunkEntry(slot,2,100,raw));
+            });
+            Path copy = tmp.resolve("copy/r.-1.0.mca");
+            AnvilRegionWriter.writeRegion(copy,target);
+            var actual = AnvilRegionReader.readChunks(copy,null).chunks();
+            assertEquals(64,actual.size());
+            for (int slot : original.keySet()) {
+                assertArrayEquals(slots.getOrDefault(slot,original.get(slot)).rawBytes(),actual.get(slot).rawBytes());
+            }
+        }
+    }
+
     @Test void readViewsFollowCommitsAndRespectTileEdges(@TempDir Path tmp) throws Exception {
         Path world = tmp.resolve("world");
         String dim = "minecraft:overworld";

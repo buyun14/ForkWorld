@@ -1395,6 +1395,64 @@ public final class ForkWorldRepository implements AutoCloseable {
         }
     }
 
+    /** Inspect only the snapshot index. A missing source slot never means delete. */
+    public synchronized List<int[]> missingTerrain(String ref, String dimension,
+            int x1, int z1, int x2, int z2) throws IOException {
+        SnapshotState state = viewState(resolveSnapshotInfo(ref).id());
+        List<int[]> missing = new ArrayList<>();
+        for (int x = x1; x <= x2; x++) {
+            for (int z = z1; z <= z2; z++) {
+                String key = WorldLayoutScanner.formatMc263RegionPath(dimension, "region", x, z);
+                var slots = state.chunks.get(key);
+                if (slots == null || !slots.containsKey(AnvilRegionReader.slotIndex(x, z))) {
+                    missing.add(new int[]{x,z});
+                }
+            }
+        }
+        // Include legacy dimension paths in one pass, even for a sparse selection.
+        if (!missing.isEmpty()) {
+            for (var entry : state.chunks.entrySet()) {
+                String path = entry.getKey();
+                if (!dimension.equals(WorldLayoutScanner.extractDimensionLabel(path))
+                        || !"region".equals(WorldLayoutScanner.extractRegionType(path))) continue;
+                var rc = AnvilRegionReader.parseRegionCoords(Path.of(path));
+                if (rc.regionX() < (x1 >> 5) || rc.regionX() > (x2 >> 5)
+                        || rc.regionZ() < (z1 >> 5) || rc.regionZ() > (z2 >> 5)) continue;
+                missing.removeIf(pos -> (pos[0] >> 5) == rc.regionX() && (pos[1] >> 5) == rc.regionZ()
+                        && entry.getValue().containsKey(AnvilRegionReader.slotIndex(pos[0], pos[1])));
+                if (missing.isEmpty()) break;
+            }
+        }
+        return missing;
+    }
+
+    @FunctionalInterface
+    public interface TerrainConsumer {
+        void accept(int x, int z, byte[] raw) throws IOException;
+    }
+
+    /** Load only the positions present at preview time, abort before applying any live changes. */
+    public synchronized void loadTerrainSelection(String ref, String dimension, int x1, int z1, int x2, int z2,
+            List<int[]> missing, TerrainConsumer consumer) throws IOException {
+        int skipped = 0;
+        for (int x = x1; x <= x2; x++) {
+            for (int z = z1; z <= z2; z++) {
+                // missingTerrain emits coordinates in this same x-major order.
+                if (skipped < missing.size()) {
+                    int[] absent = missing.get(skipped);
+                    if (x == absent[0] && z == absent[1]) {
+                        skipped++;
+                        continue;
+                    }
+                }
+                var payload = readChunkRawBytes(ref, "region", dimension, x, z)
+                        .orElseThrow(() -> new IOException("Source changed. Preview again."));
+                consumer.accept(x, z, payload.rawNbt());
+            }
+        }
+        if (skipped != missing.size()) throw new IOException("Invalid preview coverage");
+    }
+
     public synchronized Optional<ChunkPayload> readChunkRawBytes(
             String snapshotRef, String regionType, String dimension, int chunkX, int chunkZ) throws IOException {
         SnapshotInfo info = resolveSnapshotInfo(snapshotRef);

@@ -19,6 +19,18 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class ForkWorldWebServerTest {
 
+    @Test void confirmationsBindOperationAndExpire() {
+        var tokens = new Confirmations<String>();
+        long future = System.currentTimeMillis()+60000;
+        String a = tokens.issue("restore",future,"source=17");
+        assertEquals("source=17",tokens.consume(a,"restore"));
+        assertThrows(IllegalArgumentException.class,()->tokens.consume(a,"restore"));
+        String b = tokens.issue("reset",future,"area=1");
+        assertThrows(IllegalArgumentException.class,()->tokens.consume(b,"restore"));
+        String expired = tokens.issue("reset",0,"area=2");
+        assertThrows(IllegalArgumentException.class,()->tokens.consume(expired,"reset"));
+    }
+
     @Test void paletteIsOptionalAndLoadedOnlyAtStartup(@TempDir Path tmp) throws Exception {
         Path palette = tmp.resolve("terrain-palette.json");
         try (var repo = ForkWorldRepository.open(tmp.resolve("repo.db"));
