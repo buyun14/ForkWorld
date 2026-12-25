@@ -101,6 +101,71 @@ public final class ForkWorldRepository implements AutoCloseable {
         }
     }
 
+    // Only read views enter this LRU. Never retain NBT, or publish in-progress backup state.
+    private record View(Object value, long bytes) {}
+    private final LinkedHashMap<Object, View> views = new LinkedHashMap<>(8, .75f, true);
+    private long viewBudget, viewBytes;
+    private long externalVersion = -1;
+
+    public synchronized void setViewCacheMiB(int mib) {
+        if (mib < 0) throw new IllegalArgumentException("Negative cache budget");
+        viewBudget = (long) mib << 20;
+        resetViews();
+    }
+
+    private void resetViews() {
+        views.clear();
+        viewBytes = 0;
+    }
+
+    // Repository operations hold this monitor. Other connections can also commit in WAL mode.
+    private Object cachedView(Object key) throws IOException {
+        if (viewBudget == 0) return null;
+        try (Statement st = db.connection().createStatement()) {
+            long version = queryLong(st, "PRAGMA data_version");
+            if (version != externalVersion) resetViews();
+            externalVersion = version;
+        } catch (SQLException e) {
+            throw new IOException("Cannot validate read cache", e);
+        }
+        View hit = views.get(key);
+        return hit == null ? null : hit.value();
+    }
+
+    // Atlas activity flushes and tag edits do not change blob sizes or snapshot counts.
+    private void invalidateAggregates() {
+        for (String key : List.of("stats", "sizes")) {
+            View removed = views.remove(key);
+            if (removed != null) viewBytes -= removed.bytes();
+        }
+    }
+
+    private <T> T retainView(Object key, T value, long bytes) {
+        if (bytes > viewBudget) return value;
+        View old = views.remove(key);
+        if (old != null) viewBytes -= old.bytes();
+        while (viewBytes + bytes > viewBudget) viewBytes -= views.pollFirstEntry().getValue().bytes();
+        views.put(key, new View(value, bytes));
+        viewBytes += bytes;
+        return value;
+    }
+
+    private SnapshotState viewState(long id) throws IOException {
+        SnapshotState existing = (SnapshotState) cachedView(id);
+        if (existing != null) return existing;
+        SnapshotState state = resolveSnapshotState(id);
+        long slots = state.chunks.values().stream().mapToLong(Map::size).sum();
+        return retainView(id, state, 512L + slots * 208L + state.chunks.size() * 512L + state.files.size() * 384L);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<ByteArrayKey, Integer> viewSizes() throws IOException {
+        Object existing = cachedView("sizes");
+        if (existing != null) return (Map<ByteArrayKey, Integer>) existing;
+        var sizes = loadAllBlobRawSizes();
+        return retainView("sizes", sizes, 128L + sizes.size() * 144L);
+    }
+
     private final AtlasPolicies policies;
 
     public AtlasPolicies policies() { return policies; }
@@ -569,6 +634,7 @@ public final class ForkWorldRepository implements AutoCloseable {
             }
 
             conn.commit();
+            invalidateAggregates();
             conn.setAutoCommit(prevAutoCommit);
             db.checkpointWal();
 
@@ -665,8 +731,8 @@ public final class ForkWorldRepository implements AutoCloseable {
     public synchronized DiffResult diff(String refA, String refB) throws IOException {
         SnapshotInfo infoA = resolveSnapshotInfo(refA);
         SnapshotInfo infoB = resolveSnapshotInfo(refB);
-        SnapshotState stateA = resolveSnapshotState(infoA.id());
-        SnapshotState stateB = resolveSnapshotState(infoB.id());
+        SnapshotState stateA = viewState(infoA.id());
+        SnapshotState stateB = viewState(infoB.id());
 
         Map<String, long[]> dimCounts = new TreeMap<>();
         Set<String> allRegions = new HashSet<>(stateA.chunks.keySet());
@@ -722,6 +788,7 @@ public final class ForkWorldRepository implements AutoCloseable {
     }
 
     public synchronized BranchInfo createBranch(String name, String fromRef, String description) throws IOException {
+        invalidateAggregates();
         if (name == null || name.isBlank()) {
             throw new IllegalArgumentException("Branch name must not be blank");
         }
@@ -913,6 +980,7 @@ public final class ForkWorldRepository implements AutoCloseable {
             }
 
             conn.commit();
+            invalidateAggregates();
             conn.setAutoCommit(prevAutoCommit);
         } catch (SQLException e) {
             try {
@@ -940,6 +1008,7 @@ public final class ForkWorldRepository implements AutoCloseable {
         } catch (SQLException e) {
             throw new IOException("Failed to collect reachable blob hashes for GC", e);
         }
+        invalidateAggregates();
         return blobStore.deleteUnreferenced(reachable, vacuum);
     }
 
@@ -959,6 +1028,10 @@ public final class ForkWorldRepository implements AutoCloseable {
     }
 
     public synchronized RepositoryStats stats() throws IOException {
+        RepositoryStats hit = (RepositoryStats) cachedView("stats");
+        if (hit != null) return new RepositoryStats(hit.snapshotCount(), hit.branchCount(), hit.uniqueBlobs(),
+                hit.totalRawBytes(), hit.totalStoredBytes(), db.dbFileBytes(), db.walFileBytes(),
+                hit.latestChunkCountsByDimension());
         try (Statement st = db.connection().createStatement()) {
             long snapCount = queryLong(st, "SELECT COUNT(*) FROM snapshots WHERE status='COMMITTED'");
             long branchCount = queryLong(st, "SELECT COUNT(*) FROM branches");
@@ -973,15 +1046,15 @@ public final class ForkWorldRepository implements AutoCloseable {
             Map<String, Long> dimChunks = new TreeMap<>();
             try (ResultSet rs = st.executeQuery("SELECT id FROM snapshots WHERE status='COMMITTED' ORDER BY id DESC LIMIT 1")) {
                 if (rs.next()) {
-                    SnapshotState latest = resolveSnapshotState(rs.getLong(1));
+                    SnapshotState latest = viewState(rs.getLong(1));
                     for (Map.Entry<String, Map<Integer, ChunkRef>> e : latest.chunks.entrySet()) {
                         String dim = WorldLayoutScanner.extractDimensionLabel(e.getKey());
                         dimChunks.merge(dim, (long) e.getValue().size(), Long::sum);
                     }
                 }
             }
-            return new RepositoryStats(snapCount, branchCount, uniqueBlobs, rawBytes, storedBytes,
-                    db.dbFileBytes(), db.walFileBytes(), dimChunks);
+            return retainView("stats", new RepositoryStats(snapCount, branchCount, uniqueBlobs, rawBytes, storedBytes,
+                    db.dbFileBytes(), db.walFileBytes(), Collections.unmodifiableMap(dimChunks)), 256L + 256L * dimChunks.size());
         } catch (SQLException e) {
             throw new IOException("Failed to compute repository stats", e);
         }
@@ -1153,8 +1226,8 @@ public final class ForkWorldRepository implements AutoCloseable {
 
     public synchronized List<DimensionInfo> listDimensions(String snapshotRef) throws IOException {
         SnapshotInfo info = resolveSnapshotInfo(snapshotRef);
-        SnapshotState state = resolveSnapshotState(info.id());
-        Map<ByteArrayKey, Integer> rawSizes = loadAllBlobRawSizes();
+        SnapshotState state = viewState(info.id());
+        Map<ByteArrayKey, Integer> rawSizes = viewSizes();
 
         Map<String, long[]> agg = new TreeMap<>(); // [count, rawBytes, minX, maxX, minZ, maxZ]
         for (Map.Entry<String, Map<Integer, ChunkRef>> re : state.chunks.entrySet()) {
@@ -1187,8 +1260,8 @@ public final class ForkWorldRepository implements AutoCloseable {
 
     public synchronized List<ChunkSummary> listRegionChunks(String snapshotRef, String dimension) throws IOException {
         SnapshotInfo info = resolveSnapshotInfo(snapshotRef);
-        SnapshotState state = resolveSnapshotState(info.id());
-        Map<ByteArrayKey, Integer> rawSizes = loadAllBlobRawSizes();
+        SnapshotState state = viewState(info.id());
+        Map<ByteArrayKey, Integer> rawSizes = viewSizes();
 
         List<ChunkSummary> out = new ArrayList<>();
         for (Map.Entry<String, Map<Integer, ChunkRef>> re : state.chunks.entrySet()) {
@@ -1208,12 +1281,41 @@ public final class ForkWorldRepository implements AutoCloseable {
         return out;
     }
 
+    // Compare only the intersecting region. Rendering a tile never needs the global blob size index.
+    public synchronized Map<Long, ChunkDiffEntry.DiffStatus> tileChanges(
+            String refA, String refB, String dimension, int tx, int tz) throws IOException {
+        SnapshotState a = viewState(resolveSnapshotInfo(refA).id());
+        SnapshotState b = viewState(resolveSnapshotInfo(refB).id());
+        Set<String> paths = new HashSet<>(a.chunks.keySet());
+        paths.addAll(b.chunks.keySet());
+        Map<Long, ChunkDiffEntry.DiffStatus> changes = new HashMap<>();
+        for (String path : paths) {
+            if (!dimension.equals(WorldLayoutScanner.extractDimensionLabel(path))
+                    || !"region".equals(WorldLayoutScanner.extractRegionType(path))) continue;
+            var region = AnvilRegionReader.parseRegionCoords(Path.of(path));
+            if (region.regionX() != (tx >> 1) || region.regionZ() != (tz >> 1)) continue;
+            var left = a.chunks.getOrDefault(path, Map.of());
+            var right = b.chunks.getOrDefault(path, Map.of());
+            for (int x = 0; x < 16; x++) {
+                for (int z = 0; z < 16; z++) {
+                    int cx = tx * 16 + x, cz = tz * 16 + z;
+                    int slot = AnvilRegionReader.slotIndex(cx, cz);
+                    ChunkRef before = left.get(slot), after = right.get(slot);
+                    if (before == after || (before != null && after != null && before.hash().equals(after.hash()))) continue;
+                    changes.put(com.forkworld.core.render.ChunkTopDownRenderer.packKey(cx, cz), before == null ? ChunkDiffEntry.DiffStatus.ADDED
+                            : after == null ? ChunkDiffEntry.DiffStatus.DELETED : ChunkDiffEntry.DiffStatus.MODIFIED);
+                }
+            }
+        }
+        return changes;
+    }
+
     public synchronized List<ChunkDiffEntry> diffDimensionChunks(String refA, String refB, String dimension) throws IOException {
         SnapshotInfo infoA = resolveSnapshotInfo(refA);
         SnapshotInfo infoB = resolveSnapshotInfo(refB);
-        SnapshotState stateA = resolveSnapshotState(infoA.id());
-        SnapshotState stateB = resolveSnapshotState(infoB.id());
-        Map<ByteArrayKey, Integer> rawSizes = loadAllBlobRawSizes();
+        SnapshotState stateA = viewState(infoA.id());
+        SnapshotState stateB = viewState(infoB.id());
+        Map<ByteArrayKey, Integer> rawSizes = viewSizes();
 
         Set<String> regions = new HashSet<>();
         for (String r : stateA.chunks.keySet()) {
@@ -1296,7 +1398,7 @@ public final class ForkWorldRepository implements AutoCloseable {
     public synchronized Optional<ChunkPayload> readChunkRawBytes(
             String snapshotRef, String regionType, String dimension, int chunkX, int chunkZ) throws IOException {
         SnapshotInfo info = resolveSnapshotInfo(snapshotRef);
-        SnapshotState state = resolveSnapshotState(info.id());
+        SnapshotState state = viewState(info.id());
         int slot = AnvilRegionReader.slotIndex(chunkX, chunkZ);
 
         // Try MC 26.3 path first, fallback to scanning matching dimension+type
@@ -1332,7 +1434,7 @@ public final class ForkWorldRepository implements AutoCloseable {
     public synchronized Map<Long, byte[]> readTileChunkNbts(
             String snapshotRef, String dimension, int tileX, int tileZ) throws IOException {
         SnapshotInfo info = resolveSnapshotInfo(snapshotRef);
-        SnapshotState state = resolveSnapshotState(info.id());
+        SnapshotState state = viewState(info.id());
         int minCx = tileX * 16;
         int maxCx = minCx + 15;
         int minCz = tileZ * 16;
@@ -1392,8 +1494,8 @@ public final class ForkWorldRepository implements AutoCloseable {
             b=resolveSnapshotInfo(to);
             if (a.id()>=b.id()) throw new IOException("Expected an earlier baseline");
             if (!a.branch().equals(b.branch())) throw new IOException("Choose snapshots on one branch");
-            old=resolveSnapshotState(a.id());
-            now=resolveSnapshotState(b.id());
+            old=viewState(a.id());
+            now=viewState(b.id());
         }
         String url="jdbc:sqlite:"+dbPath().toUri().toASCIIString()+"?mode=ro";
         try (Connection reader=java.sql.DriverManager.getConnection(url);
@@ -1793,6 +1895,7 @@ public final class ForkWorldRepository implements AutoCloseable {
 
     @Override
     public synchronized void close() throws IOException {
+        resetViews();
         try { policies.flush(); } finally { db.close(); }
     }
 }

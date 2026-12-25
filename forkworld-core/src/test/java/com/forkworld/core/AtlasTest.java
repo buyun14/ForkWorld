@@ -29,6 +29,36 @@ class AtlasTest {
         return new AnvilRegionReader.ChunkEntry(slot,2,100,bytes.toByteArray());
     }
 
+    @Test void readViewsFollowCommitsAndRespectTileEdges(@TempDir Path tmp) throws Exception {
+        Path world = tmp.resolve("world");
+        String dim = "minecraft:overworld";
+        Path region = world.resolve("dimensions/minecraft/overworld/region/r.-1.0.mca");
+        var opts = new BackupOptions("main","manual","",true,3,50);
+        try (var repo = ForkWorldRepository.open(tmp.resolve("test.db"))) {
+            repo.setViewCacheMiB(8);
+            AnvilRegionWriter.writeRegion(region, Map.of(0,chunk(0,0,"air"),15,chunk(15,0,"air")));
+            repo.backup(world,opts,DirtyHint.empty(),EnvironmentManifest.unknown());
+            assertEquals(1, repo.stats().snapshotCount());
+            assertEquals(2, repo.listRegionChunks("1",dim).size());
+            AnvilRegionWriter.writeRegion(region, Map.of(0,chunk(0,0,"stone"),16,chunk(16,0,"air")));
+            repo.backup(world,opts,DirtyHint.empty(),EnvironmentManifest.unknown());
+            assertEquals(2, repo.stats().snapshotCount());
+            assertTrue(repo.listRegionChunks("2",dim).stream().allMatch(c -> c.rawSize() > 0));
+            var full = repo.diffDimensionChunks("1","2",dim);
+            for (int tx = -2; tx <= 0; tx++) {
+                var changes = repo.tileChanges("1","2",dim,tx,0);
+                var expected = new HashMap<Long,ChunkDiffEntry.DiffStatus>();
+                for (var e : full) {
+                    if ((e.chunkX() >> 4) == tx && e.status() != ChunkDiffEntry.DiffStatus.UNCHANGED)
+                        expected.put(com.forkworld.core.render.ChunkTopDownRenderer.packKey(e.chunkX(),e.chunkZ()),e.status());
+                }
+                assertEquals(expected, changes);
+            }
+            repo.setViewCacheMiB(0);
+            assertEquals(full, repo.diffDimensionChunks("1","2",dim));
+        }
+    }
+
     @Test void selectiveExport(@TempDir Path tmp) throws Exception {
         Path world=tmp.resolve("world"), out=tmp.resolve("copy");
         String region="dimensions/minecraft/overworld/region/r.-1.0.mca";
