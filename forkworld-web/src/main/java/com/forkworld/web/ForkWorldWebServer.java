@@ -69,6 +69,12 @@ public final class ForkWorldWebServer implements AutoCloseable {
 
     public ForkWorldWebServer(ForkWorldRepository repository, WebServerBridge bridge,
                               Path exportDir, String bindHost, int port, String configuredToken) {
+        this(repository, bridge, exportDir, bindHost, port, configuredToken, new WebTasks());
+    }
+
+    public ForkWorldWebServer(ForkWorldRepository repository, WebServerBridge bridge,
+                              Path exportDir, String bindHost, int port, String configuredToken, WebTasks tasks) {
+        this.tasks = tasks;
         this.repository = repository;
         this.bridge = bridge;
         this.exportDir = exportDir;
@@ -182,7 +188,78 @@ public final class ForkWorldWebServer implements AutoCloseable {
         }
     }
 
+    private final WebTasks tasks;
+
+    private void submit(HttpExchange ex, String action, JsonObject body) throws IOException {
+        if (List.of("backup","restore","reset").contains(action) && (bridge == null || !bridge.isOnlineServer()))
+            throw new IllegalArgumentException("Live server required");
+        String message = body.has("message") ? body.get("message").getAsString() : "web-ui";
+        boolean full = body.has("full") && body.get("full").getAsBoolean();
+        Path root = exportDir == null ? repository.dbPath().getParent().resolve("exports") : exportDir;
+        WebTasks.Work work = switch (action) {
+            case "backup" -> null; // accepted synchronously by the coordinator
+            case "verify" -> () -> {
+                var report = repository.verify(body.has("ref") ? body.get("ref").getAsString() : null);
+                if (!report.ok()) throw new IOException("Missing: " + report.missingBlobs()
+                        + ", corrupt: " + report.corruptBlobs() + " " + report.errors().stream().limit(2).toList());
+                return Map.of("checked",report.checkedBlobs());
+            };
+            case "gc" -> () -> {
+                var gc = repository.gc(false);
+                responses.clear();
+                return gc;
+            };
+            case "export" -> () -> {
+                var target = root.resolve("snapshot-" + java.util.UUID.randomUUID());
+                var copy = repository.restore(body.get("ref").getAsString(), target, null, false);
+                return Map.of("path",target.toString(),"retained",copy.restoredChunks());
+            };
+            case "atlas", "compare" -> {
+                String dim = body.get("dim").getAsString();
+                long from = body.get("from").getAsLong(), to = body.get("to").getAsLong();
+                if (action.equals("compare")) yield () -> {
+                    var report = repository.previewAtlas(Long.toString(from),Long.toString(to),dim);
+                    return new ForkWorldRepository.Atlas(report.base(), report.head(), dim, report.from(),report.to(),
+                            report.rows().stream().filter(row -> row[2] != 0).toList());
+                };
+                yield () -> {
+                    java.nio.file.Files.createDirectories(root);
+                    var target = root.resolve("atlas-" + java.util.UUID.randomUUID());
+                    var copy = repository.policies().export(dim,from,to,target);
+                    return Map.of("path",target.toString(),"retained",copy.restoredChunks());
+                };
+            }
+            case "restore", "reset" -> {
+                String token = body.get("confirmToken").getAsString();
+                yield () -> {
+                    var result = action.equals("restore") ? bridge.executeChunkRestore(token) : bridge.executeChunkReset(token);
+                    if (!result.ok()) throw new IOException(result.message());
+                    responses.clear();
+                    return result;
+                };
+            }
+            default -> throw new IllegalArgumentException("Unknown action");
+        };
+        try {
+            sendJson(ex,202,tasks.start(action,bridge,message,full,work));
+        } catch (IllegalStateException busy) {
+            sendJson(ex,409,Map.of("error",busy.getMessage()));
+        }
+    }
+
     private void handleApi(HttpExchange ex, String method, String path, Map<String, String> q) throws IOException {
+        if (path.equals("/api/tasks") && method.equals("GET")) {
+            sendJson(ex,200,q.containsKey("analysis") ? tasks.analysis(q.get("analysis")) :
+                    q.containsKey("id") ? tasks.task(q.get("id")) : tasks.list());
+            return;
+        }
+        if (path.equals("/api/tasks") && method.equals("POST")) {
+            if (!"1".equals(ex.getRequestHeaders().getFirst("X-ForkWorld-Task")))
+                throw new IllegalArgumentException("Missing task header");
+            JsonObject body = readJsonBody(ex);
+            submit(ex,body.get("action").getAsString(),body);
+            return;
+        }
         if (path.startsWith("/api/atlas/")) {
             var policies=repository.policies();
             String dim=requireParam(q,"dim");
@@ -457,10 +534,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
                 return;
             }
             JsonObject body = readJsonBody(ex);
-            String msg = body.has("message") ? body.get("message").getAsString() : "web-ui";
-            boolean full = body.has("full") && body.get("full").getAsBoolean();
-            bridge.triggerBackup(msg, full);
-            sendJson(ex, 202, Map.of("status", "started", "message", msg));
+            submit(ex,"backup",body);
             return;
         }
 

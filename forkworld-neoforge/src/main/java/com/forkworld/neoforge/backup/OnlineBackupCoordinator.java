@@ -19,6 +19,7 @@ import com.forkworld.neoforge.config.ForkWorldConfig;
 import com.forkworld.neoforge.hot.HotChunkService;
 import com.forkworld.web.ForkWorldWebServer;
 import com.forkworld.web.WebServerBridge;
+import com.forkworld.web.WebTasks;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -53,6 +54,7 @@ public final class OnlineBackupCoordinator {
     private static final Logger LOGGER = LoggerFactory.getLogger("ForkWorld");
     private static final long MAX_PRECAPTURE_BYTES = 32L * 1024L * 1024L;
 
+    private WebTasks webTasks;
     private final AtomicBoolean busy = new AtomicBoolean(false);
     private final AtomicReference<String> activeBranch = new AtomicReference<>("main");
     private final AtomicReference<String> lastSummary = new AtomicReference<>("none");
@@ -90,6 +92,7 @@ public final class OnlineBackupCoordinator {
         });
 
         try {
+            webTasks = new WebTasks();
             this.repository = ForkWorldRepository.open(this.repoPath);
             boolean hasBase = this.repository.hasAnyCommittedSnapshot(activeBranch.get());
             DirtyRegionTracker.getInstance().setHasBaseline(hasBase);
@@ -136,11 +139,9 @@ public final class OnlineBackupCoordinator {
             }
 
             @Override
-            public void triggerBackup(String message, boolean fullScan) {
-                if (server != null) {
-                    OnlineBackupCoordinator.this.triggerBackup(server, "web", message, fullScan,
-                            msg -> LOGGER.info("{}", msg.getString()));
-                }
+            public CompletableFuture<Long> triggerBackup(String message, boolean fullScan, Consumer<String> phase) {
+                if (server == null) throw new IllegalStateException("Server unavailable");
+                return startBackup(server, "web", message, fullScan, msg -> LOGGER.info("{}", msg.getString()), phase);
             }
 
             @Override
@@ -183,7 +184,7 @@ public final class OnlineBackupCoordinator {
                 repository, bridge, exportDir,
                 ForkWorldConfig.WEB_BIND_HOST.get(),
                 ForkWorldConfig.WEB_PORT.get(),
-                tok
+                tok, webTasks
         );
         webServer.configureCache(ForkWorldConfig.WEB_CACHE_MIB.get());
         webServer.start();
@@ -230,16 +231,8 @@ public final class OnlineBackupCoordinator {
     }
 
     private void runBlockingBackup(MinecraftServer srv, String reason, String message) throws Exception {
-        CompletableFuture<Void> done = new CompletableFuture<>();
-        triggerBackup(srv, reason, message, false, msg -> {
-            String s = msg.getString();
-            if (s.contains("Snapshot #")) {
-                done.complete(null);
-            } else if (s.contains("failed") || s.contains("already running") || s.contains("not initialized")) {
-                done.completeExceptionally(new IOException(s));
-            }
-        });
-        done.get(120, TimeUnit.SECONDS);
+        startBackup(srv, reason, message, false, msg -> LOGGER.info("{}", msg.getString()), ignored -> {})
+                .get(120, TimeUnit.SECONDS);
     }
 
     public synchronized void stop() {
@@ -358,127 +351,168 @@ public final class OnlineBackupCoordinator {
 
     public void triggerBackup(MinecraftServer srv, String reason, String message, boolean forceFullScan,
                               Consumer<Component> feedback) {
-        if (!isReady()) {
-            feedback.accept(Component.literal("[ForkWorld] Repository is not initialized."));
-            return;
+        try {
+            startBackup(srv, reason, message, forceFullScan, feedback, ignored -> {});
+        } catch (IllegalStateException e) {
+            feedback.accept(Component.literal("[ForkWorld] " + e.getMessage()));
         }
-        if (!busy.compareAndSet(false, true)) {
-            feedback.accept(Component.literal("[ForkWorld] Another backup or maintenance task is already running."));
-            return;
-        }
+    }
 
-        String branch = activeBranch.get();
-        boolean useMixin = ForkWorldConfig.USE_MIXIN_DIRTY_TRACKING.get();
-        boolean hasBaseline = DirtyRegionTracker.getInstance().hasBaseline();
-        boolean fullScan = forceFullScan || !hasBaseline || !useMixin;
-        EnvironmentManifest env = ModEnvironmentCollector.collect();
-        BackupOptions options = new BackupOptions(
-                branch,
-                reason,
-                message == null ? "" : message,
-                forceFullScan,
-                ForkWorldConfig.ZSTD_LEVEL.get(),
-                ForkWorldConfig.CHECKPOINT_INTERVAL.get()
-        );
+    private CompletableFuture<Long> startBackup(MinecraftServer srv, String reason, String message,
+            boolean forceFullScan, Consumer<Component> feedback, Consumer<String> phase) {
+        if (!isReady()) throw new IllegalStateException("Repository is not initialized.");
+        if (!busy.compareAndSet(false, true))
+            throw new IllegalStateException("Another backup or maintenance task is already running.");
+        CompletableFuture<Long> completion = new CompletableFuture<>();
+        try {
+            phase.accept("saving");
+            String branch = activeBranch.get();
+            boolean useMixin = ForkWorldConfig.USE_MIXIN_DIRTY_TRACKING.get();
+            boolean hasBaseline = DirtyRegionTracker.getInstance().hasBaseline();
+            boolean fullScan = forceFullScan || !hasBaseline || !useMixin;
+            EnvironmentManifest env = ModEnvironmentCollector.collect();
+            BackupOptions options = new BackupOptions(
+                    branch,
+                    reason,
+                    message == null ? "" : message,
+                    forceFullScan,
+                    ForkWorldConfig.ZSTD_LEVEL.get(),
+                    ForkWorldConfig.CHECKPOINT_INTERVAL.get()
+            );
 
-        feedback.accept(Component.literal("[ForkWorld] Flushing world and starting "
-                + (fullScan ? "full-scan" : "incremental") + " snapshot on branch '" + branch + "'..."));
+            feedback.accept(Component.literal("[ForkWorld] Flushing world and starting "
+                    + (fullScan ? "full-scan" : "incremental") + " snapshot on branch '" + branch + "'..."));
 
-        // Execute fast non-blocking consistency barrier on the server main thread:
-        // flush=false queues dirty chunks to C2ME/IOWorker without stalling the tick thread on fsync,
-        // while playerdata, level.dat, and SavedData are still saved synchronously.
-        CompletableFuture<BarrierSnapshot> barrierFuture = new CompletableFuture<>();
-        srv.execute(() -> {
-            long barrierStart = System.currentTimeMillis();
-            boolean prevAutoSave = srv.isAutoSave();
-            Map<ServerLevel, Boolean> prevNoSave = new HashMap<>();
-            List<ServerLevel> levels = new java.util.ArrayList<>();
-            try {
-                srv.setAutoSave(false);
-                for (ServerLevel lvl : srv.getAllLevels()) {
-                    prevNoSave.put(lvl, lvl.noSave);
-                    lvl.noSave = false;
-                    levels.add(lvl);
-                }
-                srv.saveEverything(true, false, true);
-
-                Map<String, byte[]> preCaptured = preCaptureCriticalFiles(worldDir);
-                long barrierMs = System.currentTimeMillis() - barrierStart;
-                barrierFuture.complete(new BarrierSnapshot(levels, preCaptured, barrierMs));
-            } catch (Throwable t) {
-                barrierFuture.completeExceptionally(t);
-            } finally {
-                for (Map.Entry<ServerLevel, Boolean> e : prevNoSave.entrySet()) {
-                    e.getKey().noSave = e.getValue();
-                }
-                srv.setAutoSave(prevAutoSave);
-            }
-        });
-
-        barrierFuture.whenComplete((barrier, err) -> {
-            if (err != null) {
-                busy.set(false);
-                LOGGER.error("[ForkWorld] Save barrier failed", err);
-                notifyOnMain(srv, feedback, Component.literal("[ForkWorld] Save barrier failed: " + err.getMessage()));
-                return;
-            }
-            worker.submit(() -> {
-                DirtyRegionTracker.DrainedEpoch drained = null;
+            // Execute fast non-blocking consistency barrier on the server main thread:
+            // flush=false queues dirty chunks to C2ME/IOWorker without stalling the tick thread on fsync,
+            // while playerdata, level.dat, and SavedData are still saved synchronously.
+            CompletableFuture<BarrierSnapshot> barrierFuture = new CompletableFuture<>();
+            srv.execute(() -> {
+                long barrierStart = System.currentTimeMillis();
+                boolean prevAutoSave = srv.isAutoSave();
+                Map<ServerLevel, Boolean> prevNoSave = new HashMap<>();
+                List<ServerLevel> levels = new java.util.ArrayList<>();
                 try {
-                    // Wait for all C2ME/IOWorker queued writes to hit disk OFF the main thread
-                    for (ServerLevel lvl : barrier.levels) {
-                        lvl.getChunkSource().chunkMap.synchronize(false).join();
+                    srv.setAutoSave(false);
+                    for (ServerLevel lvl : srv.getAllLevels()) {
+                        prevNoSave.put(lvl, lvl.noSave);
+                        lvl.noSave = false;
+                        levels.add(lvl);
                     }
-                    drained = DirtyRegionTracker.getInstance().swapAndDrain(worldDir);
+                    srv.saveEverything(true, false, true);
 
-                    DirtyHint hint = new DirtyHint(
-                            fullScan,
-                            drained.relativeSlots(),
-                            barrier.preCaptured
-                    );
-                    BackupResult res = repository.backup(worldDir, options, hint, env);
-                    DirtyRegionTracker.getInstance().setHasBaseline(true);
-                    String summary = res.formatSummary() + " | barrier=" + barrier.barrierMillis + "ms";
-                    lastSummary.set(summary);
-                    lastBackupMillis.set(System.currentTimeMillis());
-                    LOGGER.info("{}", summary);
-                    notifyOnMain(srv, feedback, Component.literal("[ForkWorld] " + summary));
-
-                    if ("scheduled".equals(reason)) {
-                        if (ForkWorldConfig.ATLAS_AUTO_EXPORT.get()) {
-                            try { repository.policies().runDue(System.currentTimeMillis(), res.snapshotId(), exportDir); }
-                            catch (Exception e) { LOGGER.warn("Atlas export failed",e); }
-                        }
-                        int pruned = 0;
-                        int maxKeep = ForkWorldConfig.MAX_SNAPSHOTS_PER_BRANCH.get();
-                        if (maxKeep > 0) {
-                            pruned += repository.pruneBranch(branch, maxKeep);
-                        }
-                        RetentionPolicy policy = new RetentionPolicy(
-                                ForkWorldConfig.RETAIN_KEEP_LATEST.get(),
-                                ForkWorldConfig.RETAIN_KEEP_HOURLY.get(),
-                                ForkWorldConfig.RETAIN_KEEP_DAILY.get(),
-                                ForkWorldConfig.RETAIN_KEEP_WEEKLY.get()
-                        );
-                        pruned += repository.pruneWithPolicy(branch, policy);
-                        if (pruned > 0) {
-                            GcStats gc = repository.gc(false);
-                            LOGGER.info("[ForkWorld] Auto-pruned {} old snapshot(s), GC reclaimed {} bytes",
-                                    pruned, gc.reclaimedStoredBytes());
-                        }
-                    }
-                    if (webServer != null) {
-                        webServer.clearTileCache();
-                    }
+                    Map<String, byte[]> preCaptured = preCaptureCriticalFiles(worldDir);
+                    long barrierMs = System.currentTimeMillis() - barrierStart;
+                    barrierFuture.complete(new BarrierSnapshot(levels, preCaptured, barrierMs));
                 } catch (Throwable t) {
-                    DirtyRegionTracker.getInstance().requeueOnFailure(drained);
-                    LOGGER.error("[ForkWorld] Backup failed", t);
-                    notifyOnMain(srv, feedback, Component.literal("[ForkWorld] Backup failed: " + t.getMessage()));
+                    barrierFuture.completeExceptionally(t);
                 } finally {
-                    busy.set(false);
+                    for (Map.Entry<ServerLevel, Boolean> e : prevNoSave.entrySet()) {
+                        e.getKey().noSave = e.getValue();
+                    }
+                    srv.setAutoSave(prevAutoSave);
                 }
             });
-        });
+
+            barrierFuture.whenComplete((barrier, err) -> {
+                if (err != null) {
+                    busy.set(false);
+                    completion.completeExceptionally(err);
+                    LOGGER.error("[ForkWorld] Save barrier failed", err);
+                    notifyOnMain(srv, feedback, Component.literal("[ForkWorld] Save barrier failed: " + err.getMessage()));
+                    return;
+                }
+                worker.submit(() -> {
+                    DirtyRegionTracker.DrainedEpoch drained = null;
+                    phase.accept("flushing");
+                    try {
+                        // Wait for all C2ME/IOWorker queued writes to hit disk OFF the main thread
+                        for (ServerLevel lvl : barrier.levels) {
+                            lvl.getChunkSource().chunkMap.synchronize(false).join();
+                        }
+                        drained = DirtyRegionTracker.getInstance().swapAndDrain(worldDir);
+
+                        DirtyHint hint = new DirtyHint(
+                                fullScan,
+                                drained.relativeSlots(),
+                                barrier.preCaptured
+                        );
+                        phase.accept("snapshot");
+                        BackupResult res = repository.backup(worldDir, options, hint, env);
+                        DirtyRegionTracker.getInstance().setHasBaseline(true);
+                        String summary = res.formatSummary() + " | barrier=" + barrier.barrierMillis + "ms";
+                        lastSummary.set(summary);
+                        lastBackupMillis.set(System.currentTimeMillis());
+                        LOGGER.info("{}", summary);
+                        notifyOnMain(srv, feedback, Component.literal("[ForkWorld] " + summary));
+
+                        if ("scheduled".equals(reason)) {
+                            if (ForkWorldConfig.ATLAS_AUTO_EXPORT.get()) {
+                                try { repository.policies().runDue(System.currentTimeMillis(), res.snapshotId(), exportDir); }
+                                catch (Exception e) { LOGGER.warn("Atlas export failed",e); }
+                            }
+                            int pruned = 0;
+                            int maxKeep = ForkWorldConfig.MAX_SNAPSHOTS_PER_BRANCH.get();
+                            if (maxKeep > 0) {
+                                pruned += repository.pruneBranch(branch, maxKeep);
+                            }
+                            RetentionPolicy policy = new RetentionPolicy(
+                                    ForkWorldConfig.RETAIN_KEEP_LATEST.get(),
+                                    ForkWorldConfig.RETAIN_KEEP_HOURLY.get(),
+                                    ForkWorldConfig.RETAIN_KEEP_DAILY.get(),
+                                    ForkWorldConfig.RETAIN_KEEP_WEEKLY.get()
+                            );
+                            pruned += repository.pruneWithPolicy(branch, policy);
+                            if (pruned > 0) {
+                                GcStats gc = repository.gc(false);
+                                LOGGER.info("[ForkWorld] Auto-pruned {} old snapshot(s), GC reclaimed {} bytes",
+                                        pruned, gc.reclaimedStoredBytes());
+                            }
+                        }
+                        if (webServer != null) {
+                            webServer.clearTileCache();
+                        }
+                        completion.complete(res.snapshotId());
+                    } catch (Throwable t) {
+                        completion.completeExceptionally(t);
+                        DirtyRegionTracker.getInstance().requeueOnFailure(drained);
+                        LOGGER.error("[ForkWorld] Backup failed", t);
+                        notifyOnMain(srv, feedback, Component.literal("[ForkWorld] Backup failed: " + t.getMessage()));
+                    } finally {
+                        busy.set(false);
+                    }
+                });
+            }).exceptionally(error -> {
+                // whenComplete also propagates barrier failures already handled above.
+                if (!completion.isDone()) {
+                    busy.set(false);
+                    completion.completeExceptionally(error);
+                }
+                return null;
+            });
+            return completion;
+        } catch (RuntimeException e) {
+            busy.set(false);
+            throw e;
+        }
+    }
+
+    public void confirmHot(MinecraftServer srv, String token, Consumer<Component> feedback) {
+        try {
+            webTasks.submitHotCommand(() -> {
+                try {
+                    var result = hotChunkService.executeByToken(srv, token);
+                    notifyOnMain(srv, feedback, Component.literal("[ForkWorld] " + result.message()
+                            + (result.evacuatedPlayers().isEmpty() ? "" : " (evacuated: " + result.evacuatedPlayers() + ")")));
+                    return result;
+                } catch (Exception e) {
+                    notifyOnMain(srv, feedback, Component.literal("[ForkWorld] " + e.getMessage()));
+                    throw e;
+                }
+            });
+        } catch (IllegalStateException e) {
+            feedback.accept(Component.literal("[ForkWorld] " + e.getMessage()));
+        }
     }
 
     public void runAsync(MinecraftServer srv, Consumer<Component> feedback, RepoTask task) {

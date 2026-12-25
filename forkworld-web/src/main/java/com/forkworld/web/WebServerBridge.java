@@ -41,7 +41,8 @@ public interface WebServerBridge {
 
     Map<String, Object> getLiveServerStatus();
 
-    void triggerBackup(String message, boolean fullScan);
+    java.util.concurrent.CompletableFuture<Long> triggerBackup(String message, boolean fullScan,
+            java.util.function.Consumer<String> phase);
 
     HotOpPreview previewChunkRestore(String ref, String dimension, int x1, int z1, int x2, int z2);
 

@@ -31,6 +31,29 @@ class ForkWorldWebServerTest {
         assertThrows(IllegalArgumentException.class,()->tokens.consume(expired,"reset"));
     }
 
+    @Test void backupTracksActualAcceptanceAndOutcome() {
+        var tasks = new WebTasks();
+        var done = new java.util.concurrent.CompletableFuture<Long>();
+        var bridge = (WebServerBridge) java.lang.reflect.Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class[]{WebServerBridge.class}, (proxy, method, args) -> {
+                    if ("busy".equals(args[0])) throw new IllegalStateException("busy");
+                    return done;
+                });
+        assertThrows(IllegalStateException.class, () -> tasks.start("backup",bridge,"busy",false,null));
+        assertTrue(tasks.list().isEmpty());
+        var task = tasks.start("backup",bridge,"manual",false,null);
+        assertEquals("running",tasks.task(task.id()).status());
+        assertThrows(IllegalStateException.class, () -> tasks.start("gc",null,"",false,()->null));
+        done.complete(37L);
+        assertEquals(java.util.Map.of("snapshotId",37L),tasks.task(task.id()).result());
+        assertTrue(new WebTasks().list().isEmpty());
+        var failure = (WebServerBridge) java.lang.reflect.Proxy.newProxyInstance(
+                getClass().getClassLoader(),new Class[]{WebServerBridge.class}, (proxy, method, args) ->
+                        java.util.concurrent.CompletableFuture.failedFuture(new java.io.IOException("disk full")));
+        assertEquals("disk full",tasks.start("backup",failure,"",false,null).error());
+        assertEquals(2,tasks.list().size());
+    }
+
     @Test void paletteIsOptionalAndLoadedOnlyAtStartup(@TempDir Path tmp) throws Exception {
         Path palette = tmp.resolve("terrain-palette.json");
         try (var repo = ForkWorldRepository.open(tmp.resolve("repo.db"));
@@ -109,6 +132,25 @@ class ForkWorldWebServerTest {
                     HttpResponse.BodyHandlers.ofString());
             assertEquals(200, snaps.statusCode());
             assertTrue(snaps.body().contains("shortFingerprint"));
+
+            var jobs = HttpRequest.newBuilder(URI.create(base+"/api/tasks"))
+                    .header("Authorization","Bearer test-secret-token");
+            var verify = HttpRequest.BodyPublishers.ofString("{\"action\":\"verify\"}");
+            assertEquals(400,client.send(jobs.POST(verify).build(),HttpResponse.BodyHandlers.ofString()).statusCode());
+            jobs.header("X-ForkWorld-Task","1");
+            var backup = HttpRequest.BodyPublishers.ofString("{\"action\":\"backup\"}");
+            assertEquals(400,client.send(jobs.POST(backup).build(),HttpResponse.BodyHandlers.ofString()).statusCode());
+            var accepted = client.send(jobs.POST(verify).build(),HttpResponse.BodyHandlers.ofString());
+            assertEquals(202,accepted.statusCode());
+            String id = com.google.gson.JsonParser.parseString(accepted.body()).getAsJsonObject().get("id").getAsString();
+            var query = jobs.GET().uri(URI.create(base+"/api/tasks?id="+id)).build();
+            String result = "";
+            for (int attempt=0;attempt<50;attempt++) {
+                result = client.send(query,HttpResponse.BodyHandlers.ofString()).body();
+                if (result.contains("success")) break;
+                Thread.sleep(20);
+            }
+            assertTrue(result.contains("success"),result);
 
             // Static HTML UI served
             var html = client.send(HttpRequest.newBuilder(URI.create(base + "/?token=test-secret-token")).GET().build(),

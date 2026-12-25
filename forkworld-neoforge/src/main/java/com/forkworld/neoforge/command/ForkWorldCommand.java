@@ -332,11 +332,7 @@ public final class ForkWorldCommand {
                                 .executes(ctx -> {
                                     CommandSourceStack src = ctx.getSource();
                                     String token = StringArgumentType.getString(ctx, "token");
-                                    coord.runAsync(src.getServer(), msg -> src.sendSuccess(() -> msg, true), repo -> {
-                                        WebServerBridge.HotOpResult res = coord.hotChunkService().executeByToken(src.getServer(), token);
-                                        return Component.literal("[ForkWorld] " + res.message()
-                                                + (res.evacuatedPlayers().isEmpty() ? "" : " (evacuated: " + res.evacuatedPlayers() + ")"));
-                                    });
+                                    coord.confirmHot(src.getServer(), token, msg -> src.sendSuccess(() -> msg, true));
                                     return 1;
                                 })))
 
