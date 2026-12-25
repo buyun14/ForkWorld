@@ -19,6 +19,31 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class ForkWorldWebServerTest {
 
+    @Test void paletteIsOptionalAndLoadedOnlyAtStartup(@TempDir Path tmp) throws Exception {
+        Path palette = tmp.resolve("terrain-palette.json");
+        try (var repo = ForkWorldRepository.open(tmp.resolve("repo.db"));
+             var web = new ForkWorldWebServer(repo, null, tmp, "127.0.0.1", 0, "test");
+             var client = HttpClient.newHttpClient()) {
+            Files.writeString(palette, """
+                    {"fingerprint":"demo","definitions":1,"colors":{"test:rock":1122867}}
+                    """);
+            web.start();
+            Files.writeString(palette, "broken");
+            for (int expected : new int[]{1, 0}) {
+                var status = client.send(HttpRequest.newBuilder(
+                        URI.create("http://127.0.0.1:" + web.actualPort() + "/api/status"))
+                        .header("Authorization","Bearer test").build(), HttpResponse.BodyHandlers.ofString());
+                assertEquals(200, status.statusCode());
+                assertEquals(expected, com.google.gson.JsonParser.parseString(status.body())
+                        .getAsJsonObject().get("materialColors").getAsInt());
+                if (expected == 1) {
+                    web.close();
+                    web.start();
+                }
+            }
+        }
+    }
+
     @Test void gzipNegotiation() {
         assertTrue(ForkWorldWebServer.acceptsGzip("br, GZip;q=0.8"));
         assertFalse(ForkWorldWebServer.acceptsGzip("gzip;q=0, br"));

@@ -86,6 +86,7 @@
       `<span>唯一对象 <b>${st.stats.uniqueBlobs}</b></span>` +
       `<span>原始 <b>${humanBytes(st.stats.totalRawBytes)}</b></span>` +
       `<span>存储 <b>${humanBytes(st.stats.totalStoredBytes)}</b> (${st.compressionPercent}%)</span>` +
+      `<span title="模组方块预计算颜色数">色板 <b>${Number(st.materialColors) || '内置'}</b></span>` +
       `<span>DB <b>${humanBytes(st.stats.dbFileBytes)}</b></span>`;
 
     const snaps = await api('/api/snapshots?limit=100' +

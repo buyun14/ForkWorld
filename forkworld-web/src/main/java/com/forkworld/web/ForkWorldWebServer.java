@@ -13,6 +13,7 @@ import com.forkworld.core.model.SnapshotInfo;
 import com.forkworld.core.model.TagInfo;
 import com.forkworld.core.model.VerifyReport;
 import com.forkworld.core.render.ChunkTopDownRenderer;
+import com.forkworld.core.render.MaterialScanner;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
@@ -63,6 +64,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
     private final String bindHost;
     private final int requestedPort;
     private final String token;
+    private Map<String, Integer> colors = Map.of();
     private HttpServer server;
 
     public ForkWorldWebServer(ForkWorldRepository repository, WebServerBridge bridge,
@@ -90,6 +92,16 @@ public final class ForkWorldWebServer implements AutoCloseable {
 
     public synchronized void start() throws IOException {
         if (server != null) return;
+        Path palette = repository.dbPath().resolveSibling(MaterialScanner.FILE);
+        colors = Map.of();
+        if (java.nio.file.Files.isRegularFile(palette)) {
+            try {
+                colors = MaterialScanner.read(palette).colors();
+                LOGGER.info("Loaded {} precomputed block colors", colors.size());
+            } catch (IOException e) {
+                LOGGER.warn("Using built-in block colors: {}", e.getMessage());
+            }
+        }
         server = HttpServer.create(new InetSocketAddress(bindHost, requestedPort), 0);
         server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         server.createContext("/", this::handleRequest);
@@ -223,6 +235,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
             out.put("onlineServer", bridge != null && bridge.isOnlineServer());
             out.put("repoPath", repository.dbPath().toString());
             out.put("stats", stats);
+            out.put("materialColors", colors.size());
             out.put("webPerformance", Map.of("requests", requests.sum(),
                     "elapsedMillis", elapsed.sum() / 1_000_000, "cache", responses.stats()));
             out.put("compressionPercent", Math.round(stats.compressionRatio() * 1000.0) / 10.0);
@@ -362,7 +375,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
             int tx = Integer.parseInt(requireParam(q, "tx"));
             int tz = Integer.parseInt(requireParam(q, "tz"));
             String compare = q.get("compare");
-            boolean isNether = dim.contains("nether");
+            boolean isNether = dim.equals("minecraft:the_nether");
 
             String first = stableId(ref);
             String second = compare == null || compare.isBlank() ? "" : stableId(compare);
@@ -378,7 +391,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
                     var nbts = repository.readTileChunkNbts(first, dim, tx, tz);
                     var overlay = second.isEmpty() || second.equals(first) ? null
                             : repository.tileChanges(first, second, dim, tx, tz);
-                    return ChunkTopDownRenderer.renderTilePng(tx, tz, nbts, isNether, overlay);
+                    return ChunkTopDownRenderer.renderTilePng(tx, tz, nbts, isNether, overlay, colors);
                 } finally {
                     tileSlots.release();
                 }
@@ -406,7 +419,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
                 sendJson(ex, 404, Map.of("error", "Chunk not present in snapshot " + ref));
                 return;
             }
-            byte[] png = ChunkTopDownRenderer.renderSingleChunkPng(payload.get().rawNbt(), dim.contains("nether"));
+            byte[] png = ChunkTopDownRenderer.renderSingleChunkPng(payload.get().rawNbt(), dim.equals("minecraft:the_nether"), colors);
             sendBytes(ex, 200, "image/png", png);
             return;
         }
