@@ -44,6 +44,11 @@ class AtlasTest {
             repo.backup(world,opts,DirtyHint.empty(),EnvironmentManifest.unknown());
             assertEquals(2, repo.stats().snapshotCount());
             assertTrue(repo.listRegionChunks("2",dim).stream().allMatch(c -> c.rawSize() > 0));
+            var tile = repo.readTileChunkNbts("2",dim,-2,0);
+            assertEquals(1, tile.size());
+            assertArrayEquals(repo.readChunkRawBytes("2","region",dim,-32,0).orElseThrow().rawNbt(),
+                    tile.get(com.forkworld.core.render.ChunkTopDownRenderer.packKey(-32,0)));
+            assertTrue(repo.readTileChunkNbts("2",dim,0,0).isEmpty());
             var full = repo.diffDimensionChunks("1","2",dim);
             for (int tx = -2; tx <= 0; tx++) {
                 var changes = repo.tileChanges("1","2",dim,tx,0);

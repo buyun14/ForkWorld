@@ -1431,15 +1431,19 @@ public final class ForkWorldRepository implements AutoCloseable {
     /**
      * Batch-loads raw uncompressed chunk NBTs for a 16x16 chunk tile (fast map tile rendering).
      */
-    public synchronized Map<Long, byte[]> readTileChunkNbts(
+    public Map<Long, byte[]> readTileChunkNbts(
             String snapshotRef, String dimension, int tileX, int tileZ) throws IOException {
-        SnapshotInfo info = resolveSnapshotInfo(snapshotRef);
-        SnapshotState state = viewState(info.id());
+        SnapshotState state;
+        synchronized (this) {
+            state = viewState(resolveSnapshotInfo(snapshotRef).id());
+        }
+        // State is immutable after materialization. Hold a short WAL read transaction for
+        // the tile, never the writer monitor during blob reads, hashing or decompression.
         int minCx = tileX * 16;
         int maxCx = minCx + 15;
         int minCz = tileZ * 16;
         int maxCz = minCz + 15;
-        Map<Long, byte[]> out = new HashMap<>();
+        Map<Long, ChunkRef> selected = new HashMap<>();
 
         for (Map.Entry<String, Map<Integer, ChunkRef>> re : state.chunks.entrySet()) {
             String p = re.getKey();
@@ -1460,11 +1464,24 @@ public final class ForkWorldRepository implements AutoCloseable {
                 int cz = rc.chunkZ(ce.getKey());
                 if (cx >= minCx && cx <= maxCx && cz >= minCz && cz <= maxCz) {
                     long key = ((long) cx << 32) | (cz & 0xFFFFFFFFL);
-                    out.put(key, blobStore.get(ce.getValue().hash()));
+                    selected.put(key, ce.getValue());
                 }
             }
         }
-        return out;
+        if (selected.isEmpty()) return Map.of();
+        String url = "jdbc:sqlite:" + dbPath().toUri().toASCIIString() + "?mode=ro";
+        try (Connection reader = java.sql.DriverManager.getConnection(url)) {
+            reader.setAutoCommit(false);
+            try (PreparedStatement query = reader.prepareStatement("SELECT raw_size,codec,data FROM blobs WHERE hash=?")) {
+                Map<Long, byte[]> result = new HashMap<>();
+                for (var entry : selected.entrySet()) {
+                    result.put(entry.getKey(), readVerifiedBlob(query, entry.getValue()));
+                }
+                return result;
+            }
+        } catch (SQLException e) {
+            throw new IOException("Cannot read terrain tile", e);
+        }
     }
 
     public record Atlas(String base, String head, String dimension, long from, long to, List<int[]> rows) {}
@@ -1504,7 +1521,7 @@ public final class ForkWorldRepository implements AutoCloseable {
         } catch (SQLException e) { throw new IOException("Atlas read failed",e); }
     }
 
-    private byte[] readAtlasBlob(PreparedStatement query,ChunkRef ref) throws SQLException,IOException {
+    private byte[] readVerifiedBlob(PreparedStatement query,ChunkRef ref) throws SQLException,IOException {
         query.setBytes(1,ref.hash().bytes());
         try (var rs=query.executeQuery()) {
             if (!rs.next()) throw new IOException("Snapshot changed or missing blob, repeat analysis");
@@ -1531,8 +1548,8 @@ public final class ForkWorldRepository implements AutoCloseable {
                 ChunkRef before=prior.get(slot), after=e.getValue();
                 int kind=0;
                 if (before==null || !before.hash().equals(after.hash())) {
-                    byte[] raw=readAtlasBlob(query,after);
-                    byte[] previous=before==null?null:readAtlasBlob(query,before);
+                    byte[] raw=readVerifiedBlob(query,after);
+                    byte[] previous=before==null?null:readVerifiedBlob(query,before);
                     try {
                         TerrainProbe p=new TerrainProbe(raw,x,z);
                         if (previous!=null) kind=p.sameBlocks(new TerrainProbe(previous,x,z))?1:2;

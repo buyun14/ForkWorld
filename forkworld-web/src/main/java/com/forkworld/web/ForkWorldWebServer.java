@@ -51,6 +51,8 @@ public final class ForkWorldWebServer implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger("ForkWorld-Web");
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
     private static final String COOKIE_NAME = "forkworld_token";
+    // Bound concurrent tile buffers and read-only connections independently of HTTP threads.
+    private final java.util.concurrent.Semaphore tileSlots = new java.util.concurrent.Semaphore(2, true);
     private final ResponseCache responses = new ResponseCache();
     private final java.util.concurrent.atomic.LongAdder requests = new java.util.concurrent.atomic.LongAdder();
     private final java.util.concurrent.atomic.LongAdder elapsed = new java.util.concurrent.atomic.LongAdder();
@@ -178,6 +180,11 @@ public final class ForkWorldWebServer implements AutoCloseable {
             }
             if (method.equals("GET") && path.equals("/api/atlas/compare")) {
                 var report=repository.previewAtlas(requireParam(q,"from"),requireParam(q,"to"),dim);
+                if ("1".equals(q.get("sparse"))) {
+                    // Only elide unchanged rows from the display response. Export uses the complete scan.
+                    report = new ForkWorldRepository.Atlas(report.base(), report.head(), report.dimension(),
+                            report.from(), report.to(), report.rows().stream().filter(row -> row[2] != 0).toList());
+                }
                 sendJson(ex,200,report);
                 return;
             }
@@ -361,10 +368,20 @@ public final class ForkWorldWebServer implements AutoCloseable {
             String second = compare == null || compare.isBlank() ? "" : stableId(compare);
             var key = List.of("tile", first, second, dim, tx, tz);
             byte[] png = responses.get(key, () -> {
-                var nbts = repository.readTileChunkNbts(first, dim, tx, tz);
-                var overlay = second.isEmpty() || second.equals(first) ? null
-                        : repository.tileChanges(first, second, dim, tx, tz);
-                return ChunkTopDownRenderer.renderTilePng(tx, tz, nbts, isNether, overlay);
+                try {
+                    tileSlots.acquire();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Tile request interrupted", e);
+                }
+                try {
+                    var nbts = repository.readTileChunkNbts(first, dim, tx, tz);
+                    var overlay = second.isEmpty() || second.equals(first) ? null
+                            : repository.tileChanges(first, second, dim, tx, tz);
+                    return ChunkTopDownRenderer.renderTilePng(tx, tz, nbts, isNether, overlay);
+                } finally {
+                    tileSlots.release();
+                }
             });
             sendBytes(ex, 200, "image/png", png);
             return;
