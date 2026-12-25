@@ -23,6 +23,10 @@ public final class ChunkTopDownRenderer {
     }
 
     public static ChunkPixels renderChunk16x16(byte[] rawChunkNbt, boolean isNether) {
+        return renderChunk16x16(rawChunkNbt, isNether, Map.of());
+    }
+
+    public static ChunkPixels renderChunk16x16(byte[] rawChunkNbt, boolean isNether, Map<String, Integer> colors) {
         int[] rgb = new int[256];
         short[] heights = new short[256];
         Arrays.fill(rgb, 0x1E232D);
@@ -42,7 +46,7 @@ public final class ChunkTopDownRenderer {
         }
         int baseWorldY = chunk.minSectionY() * 16;
         long[] ws = chunk.worldSurface();
-        boolean useHeightmap = !isNether && ws != null && ws.length >= 37;
+        int bits = isNether || ws == null ? 0 : heightBits(ws.length);
 
         for (int z = 0; z < 16; z++) {
             for (int x = 0; x < 16; x++) {
@@ -50,8 +54,8 @@ public final class ChunkTopDownRenderer {
                 String foundBlock = null;
                 int foundY = baseWorldY;
 
-                if (useHeightmap) {
-                    int hVal = getHeightmapValue(ws, idx);
+                if (bits != 0) {
+                    int hVal = getHeightmapValue(ws, idx, bits);
                     int surfaceY = baseWorldY + hVal - 1;
                     // Check surfaceY and a few blocks below in case of air/water mismatch
                     for (int y = surfaceY; y >= surfaceY - 4; y--) {
@@ -83,7 +87,8 @@ public final class ChunkTopDownRenderer {
                 }
 
                 heights[idx] = (short) foundY;
-                rgb[idx] = foundBlock == null ? 0x1E232D : BlockColorPalette.colorOf(foundBlock);
+                Integer sampled = foundBlock == null ? null : colors.get(foundBlock);
+                rgb[idx] = sampled != null ? sampled : foundBlock == null ? 0x1E232D : BlockColorPalette.colorOf(foundBlock);
             }
         }
 
@@ -106,7 +111,11 @@ public final class ChunkTopDownRenderer {
     }
 
     public static byte[] renderSingleChunkPng(byte[] rawChunkNbt, boolean isNether) throws IOException {
-        ChunkPixels cp = renderChunk16x16(rawChunkNbt, isNether);
+        return renderSingleChunkPng(rawChunkNbt, isNether, Map.of());
+    }
+
+    public static byte[] renderSingleChunkPng(byte[] rawChunkNbt, boolean isNether, Map<String, Integer> colors) throws IOException {
+        ChunkPixels cp = renderChunk16x16(rawChunkNbt, isNether, colors);
         // Upscale 8x to 128x128 for crisp preview in inspector drawer
         int scale = 8;
         int dim = 16 * scale;
@@ -131,6 +140,12 @@ public final class ChunkTopDownRenderer {
             boolean isNether,
             Map<Long, ChunkDiffEntry.DiffStatus> diffOverlay
     ) throws IOException {
+        return renderTilePng(tileX, tileZ, chunkNbts, isNether, diffOverlay, Map.of());
+    }
+
+    public static byte[] renderTilePng(int tileX, int tileZ, Map<Long, byte[]> chunkNbts,
+            boolean isNether, Map<Long, ChunkDiffEntry.DiffStatus> diffOverlay,
+            Map<String, Integer> colors) throws IOException {
         int[] pixels = new int[TILE_SIZE * TILE_SIZE];
         Arrays.fill(pixels, EMPTY_BG);
 
@@ -145,7 +160,7 @@ public final class ChunkTopDownRenderer {
 
                 int[] chunkRgb = null;
                 if (nbt != null) {
-                    chunkRgb = renderChunk16x16(nbt, isNether).rgb256();
+                    chunkRgb = renderChunk16x16(nbt, isNether, colors).rgb256();
                 } else if (status != ChunkDiffEntry.DiffStatus.DELETED) {
                     // Subtle checkerboard for ungenerated empty chunks
                     int bg = ((cx + cz) & 1) == 0 ? 0x10151D : 0x141A24;
@@ -194,11 +209,22 @@ public final class ChunkTopDownRenderer {
         return sec.blockAt(x, worldY & 15, z);
     }
 
-    private static int getHeightmapValue(long[] packed, int colIndex) {
-        // MC 1.16+ packs 9-bit heights, 7 values per 64-bit long (no spanning)
-        int valuesPerLong = 7;
-        int longIdx = colIndex / valuesPerLong;
-        int bitOffset = (colIndex % valuesPerLong) * 9;
-        return (int) ((packed[longIdx] >>> bitOffset) & 0x1FFL);
+    // Non-spanning height maps hold 256 entries, each encoding 0..dimensionHeight.
+    // 11 and 12 bits share the same array length: use section scans in ambiguous cases.
+    static int heightBits(int longs) {
+        return switch (longs) {
+            case 22 -> 5;
+            case 26 -> 6;
+            case 29 -> 7;
+            case 32 -> 8;
+            case 37 -> 9;
+            case 43 -> 10;
+            default -> 0;
+        };
+    }
+
+    static int getHeightmapValue(long[] packed, int index, int bits) {
+        int perLong = 64 / bits;
+        return (int) ((packed[index / perLong] >>> ((index % perLong) * bits)) & ((1L << bits) - 1));
     }
 }

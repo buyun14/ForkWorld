@@ -206,8 +206,8 @@ public final class MinimalNbtReader {
                 int t = readUnsignedByte();
                 if (t == TAG_END) break;
                 String k = readString();
-                // MC 26.3 uses empty key "" for block name; legacy MC 1.21 uses "Name"
-                if ((k.isEmpty() || "Name".equals(k)) && t == TAG_STRING) {
+                // 26.3 compound palettes use id; also accept compact and legacy names.
+                if ((k.isEmpty() || "id".equals(k) || "Name".equals(k)) && t == TAG_STRING) {
                     blockName = readString();
                 } else {
                     skip(t);
