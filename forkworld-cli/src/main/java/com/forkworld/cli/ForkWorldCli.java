@@ -72,6 +72,13 @@ public final class ForkWorldCli {
             case "stats" -> cmdStats(parsed);
             case "tag" -> cmdTag(parsed);
             case "retain" -> cmdRetain(parsed);
+            case "items" -> {
+                Path out = Path.of(parsed.option("out", "item-catalog.json"));
+                MaterialScanner.itemCatalog(Path.of(parsed.requireOption("mods")), out,
+                        Integer.parseInt(parsed.option("delay-ms", "30")));
+                System.out.println("Item catalog: " + out);
+                yield 0;
+            }
             case "palette" -> {
                 Path output = Path.of(parsed.option("out", MaterialScanner.FILE));
                 var palette = MaterialScanner.generate(Path.of(parsed.requireOption("mods")), output,
@@ -393,6 +400,7 @@ public final class ForkWorldCli {
                   delete  --repo <db> <ref>
                   gc      --repo <db> [--delete <ref>] [--vacuum]
                   stats   --repo <db>
+                  items   --mods <jar-or-directory> [--out item-catalog.json] [--delay-ms 30]
                   palette --mods <jar-or-directory> [--out terrain-palette.json] [--delay-ms 20]
                   web     --repo <db> [--host 127.0.0.1] [--port 8765] [--token <secret>]
                 """);

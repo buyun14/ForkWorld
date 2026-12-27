@@ -174,6 +174,68 @@ public final class MaterialScanner implements AutoCloseable {
         }
     }
 
+    /** CLI only. The resulting local catalog is opened in the browser, never uploaded. */
+    public static void itemCatalog(Path source, Path output, int delay) throws IOException {
+        if (delay < 0 || delay > 1000 || !output.toString().endsWith(".json"))
+            throw new IllegalArgumentException("Specify a .json output and 0..1000 ms delay");
+        List<Path> jars;
+        if (Files.isDirectory(source)) {
+            try (var paths = Files.list(source)) {
+                jars = paths.filter(p -> p.toString().endsWith(".jar") && Files.isRegularFile(p)).sorted().toList();
+            }
+        } else jars = List.of(source);
+        Map<String,String> names = new TreeMap<>(), icons = new TreeMap<>();
+        long available = 24L << 20;
+        for (var jar : jars) {
+            try (var scan = new MaterialScanner()) {
+                scan.index(jar, 0);
+                for (String path : new TreeSet<>(scan.assets.keySet())) {
+                    if (path.endsWith("/lang/zh_cn.json") || path.endsWith("/lang/en_us.json")) {
+                        try {
+                            for (var pair : scan.json(path).entrySet()) {
+                                String[] parts = pair.getKey().split("\\.", 3);
+                                if (parts.length != 3 || !Set.of("block","item").contains(parts[0])
+                                        || !pair.getValue().isJsonPrimitive()) continue;
+                                String key = parts[1] + ":" + parts[2], text = pair.getValue().getAsString();
+                                if (text.length() > 160 || names.size() >= 60000) continue;
+                                if (path.endsWith("zh_cn.json")) names.put(key, text);
+                                else names.putIfAbsent(key, text);
+                            }
+                        } catch (IOException | RuntimeException bad) {
+                            LOG.warn("Skipping unreadable translations: {}", path);
+                        }
+                    } else if (available > 0 && path.endsWith(".png") &&
+                            (path.contains("/textures/item/") || path.contains("/textures/block/"))) {
+                        String[] parts = path.split("/", 5);
+                        if (parts.length != 5 || parts[4].length() > 160) continue;
+                        String id = parts[1] + ":" + parts[4].substring(0, parts[4].length() - 4);
+                        var zip = scan.assets.get(path);
+                        var entry = zip.getEntry(path);
+                        if (entry.getSize() < 24 || entry.getSize() > 32768) continue;
+                        try (var in = zip.getInputStream(entry)) {
+                            byte[] png = in.readNBytes(32769);
+                            if (png.length < 24 || png.length > 32768) continue;
+                            var header = java.nio.ByteBuffer.wrap(png);
+                            int width = header.getInt(16), height = header.getInt(20);
+                            if (header.getLong(0) != 0x89504e470d0a1a0aL || width < 1 || width > 128 || height != width) continue;
+                            icons.put(id, Base64.getEncoder().encodeToString(png));
+                            available -= png.length;
+                        }
+                    }
+                }
+            }
+            try { Thread.sleep(delay); }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException();
+            }
+        }
+        if (names.isEmpty() && icons.isEmpty()) throw new IOException("No item assets found");
+        try (var out = Files.newBufferedWriter(output, StandardOpenOption.CREATE_NEW)) {
+            GSON.toJson(Map.of("names", names, "icons", icons), out);
+        }
+    }
+
     private Palette build(String key, int delayMillis) throws IOException {
         int total = 0;
         Map<String, Integer> colors = new HashMap<>();

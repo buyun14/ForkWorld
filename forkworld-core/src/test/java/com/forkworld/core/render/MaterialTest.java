@@ -68,6 +68,21 @@ class MaterialTest {
         assertEquals(0x00ff00, MaterialScanner.read(out).colors().get("test:rock"));
     }
 
+    @Test void itemCatalogPrefersChineseAndRefusesOverwrite(@TempDir Path tmp) throws Exception {
+        Path jar = tmp.resolve("items.jar"), catalog = tmp.resolve("items.json");
+        try (var zip = new ZipOutputStream(Files.newOutputStream(jar))) {
+            entry(zip,"lang/en_us", "{\"item.test.key\":\"Key\"}");
+            entry(zip,"lang/zh_cn", "{\"item.test.key\":\"钥匙\"}");
+            zip.putNextEntry(new ZipEntry("assets/test/textures/item/key.png"));
+            ImageIO.write(new BufferedImage(16,16,BufferedImage.TYPE_INT_ARGB), "png", zip);
+            zip.closeEntry();
+        }
+        MaterialScanner.itemCatalog(jar, catalog, 0);
+        String text = Files.readString(catalog);
+        assertTrue(text.contains("钥匙") && text.contains("iVBOR"));
+        assertThrows(FileAlreadyExistsException.class, () -> MaterialScanner.itemCatalog(jar,catalog,0));
+    }
+
     @Test void packedHeights() {
         for (int bits = 5; bits <= 10; bits++) {
             int n = 64 / bits;
