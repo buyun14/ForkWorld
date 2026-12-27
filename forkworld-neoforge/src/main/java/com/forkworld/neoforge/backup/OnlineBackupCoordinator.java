@@ -19,6 +19,7 @@ import com.forkworld.neoforge.config.ForkWorldConfig;
 import com.forkworld.neoforge.hot.HotChunkService;
 import com.forkworld.web.ForkWorldWebServer;
 import com.forkworld.web.WebServerBridge;
+import com.forkworld.web.PlayerRecovery;
 import com.forkworld.web.WebTasks;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
@@ -68,6 +69,7 @@ public final class OnlineBackupCoordinator {
     private ExecutorService worker;
     private HotChunkService hotChunkService;
     private ForkWorldWebServer webServer;
+    private PlayerRecovery playerRecovery;
     private long tickCounter = 0;
 
     public synchronized void start(MinecraftServer server) {
@@ -100,6 +102,13 @@ public final class OnlineBackupCoordinator {
             LOGGER.info("ForkWorld initialized: world={}, repo={}, branch={}, hasBaseline={}, mixinTracking={}",
                     worldDir, repoPath, activeBranch.get(), hasBase, DirtyRegionTracker.getInstance().isEnabled());
 
+            playerRecovery = null;
+            try {
+                playerRecovery = new PlayerRecovery(repoPath, worldDir, ModEnvironmentCollector.collect());
+                playerRecovery.onStarting();
+            } catch (IOException | RuntimeException e) {
+                LOGGER.warn("Player recovery skipped: {}", e.getMessage());
+            }
             if (ForkWorldConfig.WEB_ENABLED.get()) {
                 startWebServer();
             }
@@ -190,6 +199,7 @@ public final class OnlineBackupCoordinator {
                 ForkWorldConfig.WEB_PORT.get(),
                 tok, webTasks
         );
+        webServer.enablePlayerRecovery(playerRecovery);
         webServer.configureCache(ForkWorldConfig.WEB_CACHE_MIB.get());
         webServer.start();
         return webServer.accessUrl();

@@ -374,6 +374,9 @@ public final class ForkWorldCli {
         try (ForkWorldRepository r = ForkWorldRepository.open(repo);
              ForkWorldWebServer web = new ForkWorldWebServer(r, null, repo.toAbsolutePath().getParent().resolve("exports"),
                      host, port, token)) {
+            String playerWorld = args.option("player-world", null);
+            if (playerWorld != null)
+                web.enablePlayerRecovery(new com.forkworld.web.PlayerRecovery(repo, Path.of(playerWorld), null));
             web.start();
             System.out.println("ForkWorld Web UI running at: " + web.accessUrl());
             System.out.println("Press Ctrl+C to stop.");
@@ -402,7 +405,7 @@ public final class ForkWorldCli {
                   stats   --repo <db>
                   items   --mods <jar-or-directory> [--out item-catalog.json] [--delay-ms 30]
                   palette --mods <jar-or-directory> [--out terrain-palette.json] [--delay-ms 20]
-                  web     --repo <db> [--host 127.0.0.1] [--port 8765] [--token <secret>]
+                  web     --repo <db> [--host 127.0.0.1] [--port 8765] [--token <secret>] [--player-world <stopped-world>]
                 """);
     }
 

@@ -247,6 +247,44 @@ public final class ForkWorldWebServer implements AutoCloseable {
         }
     }
 
+    private PlayerRecovery recovery;
+
+    public void enablePlayerRecovery(PlayerRecovery recovery) {
+        if (server != null) throw new IllegalStateException("请在面板启动前指定世界");
+        this.recovery = recovery;
+    }
+
+    private void recover(HttpExchange ex) throws IOException {
+        if (recovery == null || !"1".equals(ex.getRequestHeaders().getFirst("X-ForkWorld-Player")))
+            throw new IllegalArgumentException("玩家恢复未启用或缺少请求标识");
+        ex.getResponseHeaders().set("Cache-Control", "private, no-store");
+        if (!inspection.tryAcquire()) {
+            sendJson(ex, 429, Map.of("error", "正在读取其他快照，请稍后再试"));
+            return;
+        }
+        Object result;
+        try {
+            byte[] raw = ex.getRequestBody().readNBytes(8193);
+            if (raw.length > 8192) throw new IllegalArgumentException("恢复请求过大");
+            var body = GSON.fromJson(new String(raw, StandardCharsets.UTF_8), JsonObject.class);
+            if (body == null) throw new IllegalArgumentException("缺少恢复参数");
+            if (body.has("cancel")) {
+                recovery.cancel(body.get("cancel").getAsString());
+                result = Map.of("cancelled", true);
+            } else if (body.has("token")) {
+                result = recovery.confirm(body.get("token").getAsString());
+            } else {
+                var request = GSON.fromJson(body, PlayerRecovery.Request.class);
+                if (bridge != null && bridge.onlinePlayers().containsKey(request.uuid()))
+                    throw new IllegalArgumentException("请让玩家先退出游戏并等待在线名单更新");
+                result = recovery.preview(request);
+            }
+        } finally {
+            inspection.release();
+        }
+        sendJson(ex, 200, result);
+    }
+
     private final java.util.concurrent.Semaphore inspection = new java.util.concurrent.Semaphore(1);
 
     private void inspect(HttpExchange ex, String path, Map<String,String> q) throws IOException {
@@ -260,7 +298,11 @@ public final class ForkWorldWebServer implements AutoCloseable {
         try {
             var reader = new com.forkworld.core.engine.SnapshotInspector(repository.dbPath());
             String ref = requireParam(q, "ref");
-            if (path.equals("/api/environment")) {
+            if (path.equals("/api/players/position")) {
+                var file = reader.playerUnlessUnchanged(Long.parseLong(ref), requireParam(q, "uuid"), q.get("previous"));
+                result = jsonBytes(file.data() == null ? Map.of("unchanged", true) :
+                        Map.of("hash", file.hash(), "point", PlayerPreview.position(file.data())));
+            } else if (path.equals("/api/environment")) {
                 if ("live".equals(ref) && bridge == null) throw new IllegalArgumentException("离线仓库没有运行环境");
                 result = jsonBytes("live".equals(ref) ? bridge.currentEnvironment() : reader.environment(Long.parseLong(ref)));
             } else if (download || q.containsKey("uuid")) {
@@ -272,6 +314,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
                 } else result = jsonBytes(PlayerPreview.parse(file));
             } else {
                 result = jsonBytes(Map.of("players", reader.players(Long.parseLong(ref)),
+                        "recovery", recovery == null ? Map.of("mode", "disabled") : recovery.status(),
                         "online", bridge == null ? Map.of() : bridge.onlinePlayers()));
             }
         } finally {
@@ -282,7 +325,11 @@ public final class ForkWorldWebServer implements AutoCloseable {
     }
 
     private void handleApi(HttpExchange ex, String method, String path, Map<String, String> q) throws IOException {
-        if (method.equals("GET") && (path.equals("/api/environment") || path.equals("/api/players")
+        if (method.equals("POST") && path.equals("/api/players/recover")) {
+            recover(ex);
+            return;
+        }
+        if (method.equals("GET") && (path.equals("/api/players/position") || path.equals("/api/environment") || path.equals("/api/players")
                 || path.equals("/api/players/export"))) {
             inspect(ex, path, q);
             return;
