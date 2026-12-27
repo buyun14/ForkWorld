@@ -113,12 +113,20 @@ public final class SnapshotInspector {
     }
 
     public byte[] playerData(long id, String uuid) throws IOException {
+        return playerUnlessUnchanged(id, uuid, null).data();
+    }
+
+    public record PlayerFile(String hash, byte[] data) {}
+
+    /** Adjacent snapshots often share a file. Skip the blob entirely for repeated trail points. */
+    public PlayerFile playerUnlessUnchanged(long id, String uuid, String previous) throws IOException {
         if (!PLAYER.matcher(uuid + ".dat").matches()) throw new IllegalArgumentException("无效的玩家 UUID");
         record FileBlob(ByteArrayKey hash, int rawSize, int codec, byte[] payload) {}
         var blob = read(c -> {
             var found = list(c, id, uuid);
             if (found.isEmpty()) throw new IllegalArgumentException("此快照中没有该玩家");
             var hash = HexFormat.of().parseHex(found.getFirst().hash);
+            if (found.getFirst().hash.equalsIgnoreCase(previous)) return null;
             try (var s = c.prepareStatement("""
                     SELECT raw_size,codec,data FROM blobs WHERE hash=? AND raw_size BETWEEN 1 AND ?
                     AND length(data)<=?
@@ -132,6 +140,8 @@ public final class SnapshotInspector {
                 }
             }
         });
-        return SqliteBlobStore.decodeAndVerify(blob.hash(), blob.rawSize(), blob.codec(), blob.payload());
+        if (blob == null) return new PlayerFile(previous, null);
+        return new PlayerFile(blob.hash().toHex(),
+                SqliteBlobStore.decodeAndVerify(blob.hash(), blob.rawSize(), blob.codec(), blob.payload()));
     }
 }

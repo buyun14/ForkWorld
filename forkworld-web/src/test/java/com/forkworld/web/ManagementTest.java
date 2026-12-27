@@ -65,6 +65,9 @@ class ManagementTest {
             assertEquals(1, reader.players(2).size());
             assertEquals(ID, reader.players(2).getFirst().uuid());
             assertArrayEquals(data, reader.playerData(2, ID));
+            var previous = reader.playerUnlessUnchanged(2, ID, null);
+            assertNull(reader.playerUnlessUnchanged(1, ID, previous.hash()).data());
+            assertEquals(java.util.Map.of("Dimension","test:planet"), PlayerPreview.position(previous.data()));
             assertTrue(reader.players(3).isEmpty());
             assertThrows(IllegalArgumentException.class, () -> reader.playerData(3, ID));
             assertThrows(IllegalArgumentException.class, () -> reader.players(4));
