@@ -210,43 +210,129 @@
     });
   }
 
+  const names = ForkWorldNames, itemIcons = new Map();
+  const dimensionLabel = id => names.label('dimension', id);
+  const nameKey = 'forkworld.registry.v1';
+  function showNameCount() {
+    $('catalogCount').textContent = '已导入 ' + names.count() + ' 个名称 · ' + itemIcons.size + ' 个图标';
+  }
+  try {
+    const saved = localStorage.getItem(nameKey);
+    if (saved) {
+      names.ingest(JSON.parse(saved));
+      $('rememberNames').checked = true;
+    }
+  } catch { /* Browser storage may be disabled. */ }
+  showNameCount();
+
+  function saveNames() {
+    try {
+      if ($('rememberNames').checked) localStorage.setItem(nameKey, JSON.stringify(names.exportNames()));
+      else localStorage.removeItem(nameKey);
+    } catch {
+      toast('浏览器存储不可用或空间不足，本次更改未保存');
+    }
+  }
+  function updateLabel(node) {
+    const {kind, resource} = node.dataset;
+    const translated = names.name(kind, resource);
+    node.textContent = (translated || resource) + (node.dataset.suffix || '');
+    if (translated && translated !== resource) {
+      const key = document.createElement('span');
+      key.className = 'registryId';
+      key.textContent = resource;
+      node.append(key);
+    }
+  }
+  function resourceLabel(kind, resource) {
+    const node = document.createElement('span');
+    node.dataset.kind = kind;
+    node.dataset.resource = resource;
+    updateLabel(node);
+    return node;
+  }
+  function updateDimensions() {
+    $('selectDim').replaceChildren(...state.dimensions.map(d => new Option(dimensionLabel(d.dimension), d.dimension)));
+    $('selectDim').value = state.dim;
+  }
+  function refreshNames() {
+    saveNames();
+    showNameCount();
+    updateDimensions();
+    if (shownDiff) renderDiff(shownDiff);
+    document.querySelectorAll('[data-resource]').forEach(updateLabel);
+    $('profile').querySelectorAll('.stackName').forEach(updateIcon);
+    $('profile').querySelector('.itemSearch')?.dispatchEvent(new Event('input'));
+    renderTasks();
+  }
+  $('rememberNames').onchange = saveNames;
+  $('clearNames').onclick = () => {
+    names.clear();
+    itemIcons.clear();
+    $('rememberNames').checked = false;
+    refreshNames();
+  };
+  document.addEventListener('click', e => {
+    if (!$('nameSettings').contains(e.target)) $('nameSettings').open = false;
+  });
   $('loadCatalog').onclick = () => $('catalog').click();
-  const itemNames = new Map(), itemIcons = new Map();
   $('catalog').onchange = async e => {
     try {
       for (const file of e.target.files) {
-        if (file.size > 64 * 1024 * 1024) throw Error('单份图鉴上限为 64 MiB');
-        const data = JSON.parse(await file.text());
-        if (!data.names || !data.icons) throw Error('请导入 CLI items 生成的图鉴');
-        for (const [id, name] of Object.entries(data.names))
-          if (typeof name === 'string' && name.length <= 160) itemNames.set(id, name);
-        for (const [id, png] of Object.entries(data.icons))
-          if (typeof png === 'string' && png.length <= 44000 && /^iVBORw0KGgo[A-Za-z0-9+/=]+$/.test(png))
+        if (file.size > 64 * 1024 * 1024) throw Error('单份文件上限为 64 MiB');
+        const data = JSON.parse((await file.text()).replace(/^\uFEFF/, ''));
+        const count = names.ingest(data);
+        let icons = 0;
+        for (const [id, png] of Object.entries(data.icons || {})) {
+          if (typeof png === 'string' && png.length <= 44000 && /^iVBORw0KGgo[A-Za-z0-9+/=]+$/.test(png)) {
             itemIcons.set(id, png);
+            icons++;
+          }
+        }
+        if (!count && !icons) throw Error('没有找到可用的名称或图标');
       }
-      $('catalogCount').textContent = itemNames.size + ' 名称 · ' + itemIcons.size + ' 图标';
-      $('playerList').querySelector('[aria-pressed=true]')?.click();
+      toast('已更新中文名称');
     } catch (e) { toast(e.message); }
-    finally { e.target.value = ''; }
+    finally { e.target.value = ''; refreshNames(); }
   };
 
-  function itemCell(cell, item) {
-    if (!item) return;
-    const icon = itemIcons.get(item.id);
+  function updateIcon(node) {
+    const icon = itemIcons.get(node.dataset.resource);
     if (icon) {
       const image = document.createElement('img');
       image.src = 'data:image/png;base64,' + icon;
       image.alt = '';
       image.loading = 'lazy';
-      cell.prepend(image);
+      node.prepend(image);
     }
+  }
+
+  function itemCell(cell, item) {
+    if (!item) return;
+    const node = resourceLabel('item', item.id || '?');
+    node.className = 'stackName';
+    node.dataset.suffix = ' × ' + (item.count ?? item.Count ?? 1);
+    updateLabel(node);
+    updateIcon(node);
+    cell.replaceChildren(node);
     const parts = Object.entries(item.components || {});
     if (parts.length) {
       const info = document.createElement('details');
-      info.innerHTML = '<summary>组件 · ' + parts.length + '</summary>' +
-        parts.map(([k,v]) => '<small>' + esc(k) + ' · ' + esc(v) + '</small>').join('');
+      const summary = document.createElement('summary');
+      summary.textContent = '组件 · ' + parts.length;
+      info.append(summary);
+      for (const [key, value] of parts) {
+        const row = document.createElement('small');
+        row.append(resourceLabel('component', key), ' · ' + value);
+        info.append(row);
+      }
       cell.append(info);
     }
+  }
+
+  function recoveryChange(text) {
+    const kind = text.startsWith('位置 ') ? 'dimension' : 'item';
+    return text.replace(/[a-z0-9_.-]+:[a-z0-9_./-]+/g, id => names.label(kind, id));
   }
 
   const recoveryPost = data => post('/api/players/recover', data, {'X-ForkWorld-Player': '1'});
@@ -292,8 +378,8 @@
           }
           if (epoch !== inspectionEpoch || !pane.contains(trail)) return;
           const line = document.createElement('div');
-          line.textContent = '#' + cursor + ' · ' + fmtTime(snap.createdAtMillis) + '　' +
-            (point.Dimension || '未知维度') + '　' + (point.Pos?.map(Math.floor).join(' / ') || '未知位置');
+          line.append('#' + cursor + ' · ' + fmtTime(snap.createdAtMillis) + '　',
+            resourceLabel('dimension', point.Dimension || '未知维度'), '　' + (point.Pos?.map(Math.floor).join(' / ') || '未知位置'));
           trail.append(line);
           cursor = String(snap.parentId);
           if (snapshots.has(cursor)) await new Promise(resolve => setTimeout(resolve, 120));
@@ -319,7 +405,7 @@
         if (!Number.isInteger(i.Slot)) continue;
         const label = document.createElement('label');
         label.innerHTML = '<input type="checkbox" name="' + name + '" value="' + i.Slot + '">';
-        label.append(i.Slot + ' · ' + (itemNames.get(i.id) || i.id) + ' × ' + (i.count ?? i.Count ?? 1));
+        label.append(i.Slot + ' · ', resourceLabel('item', i.id), ' × ' + (i.count ?? i.Count ?? 1));
         group.append(label);
       }
       form.append(group);
@@ -342,7 +428,7 @@
         const warning = '恢复可能覆盖物品或复制已转移的物品。' + (selection.position ? '位置不检查地形安全。' : '') +
           (plan.scheduled ? '请保持玩家离线，重启时再次核验。' : '离线模式无法核实运行环境，请确认世界与模组匹配。');
         showConfirmModal('确认恢复 · #' + ref, [id, plan.world, '当前原档 ' + plan.original.slice(0,12),
-          ...plan.changes, warning, '确认后保存原档。预览有效期 90 秒。'].join('\n'), async () => {
+          ...plan.changes.map(recoveryChange), warning, '确认后保存原档。预览有效期 90 秒。'].join('\n'), async () => {
           const result = await recoveryPost({token:plan.token});
           inspectionCache.clear();
           setupInspection();
@@ -425,7 +511,7 @@
           return new Map((Array.isArray(p?.[key]) ? p[key] : []).map(i => [i.Slot, i]));
         }
         const a = slots(from), b = slots(to);
-        const label = i => i && (itemNames.has(i.id) ? itemNames.get(i.id) + ' · ' : '') + (i.id || '?') + ' × ' + (i.count ?? i.Count ?? 1);
+        const label = i => i && (i.id || '?') + ' × ' + (i.count ?? i.Count ?? 1);
         const ordered = [...new Set([...a.keys(), ...b.keys()])].sort((x,y) => x-y);
         const rows = ordered.map(slot => {
           const x = a.get(slot), y = b.get(slot), changed = x?.hash !== y?.hash;
@@ -465,6 +551,33 @@
       pane.insertAdjacentHTML('beforeend', table(heading('玩家'), fields.map(([name, get]) =>
         row(name, get(from), get(to)))) + '<h2>背包</h2>' + inventory('Inventory') +
         '<h2>末影箱</h2>' + inventory('EnderItems'));
+      const stats = pane.querySelector('tbody');
+      for (const [index, kind] of [[0,'dimension'], [4,'entity']]) {
+        const get = fields[index][1];
+        const cells = stats.rows[index].cells;
+        if (both && get(from)) cells[1].replaceChildren(resourceLabel(kind, get(from)));
+        if (get(to)) cells[both ? 2 : 1].replaceChildren(resourceLabel(kind, get(to)));
+      }
+      const stacks = pane.querySelectorAll('tr:has(.stackName)');
+      if (stacks.length) {
+        const search = document.createElement('input');
+        search.type = 'search';
+        search.className = 'itemSearch';
+        search.placeholder = '筛选背包与末影箱 · 中文名、物品 ID 或组件';
+        search.setAttribute('aria-label', search.placeholder);
+        const count = document.createElement('small');
+        count.className = 'muted';
+        search.oninput = () => {
+          const q = search.value.trim().toLowerCase();
+          let matches = 0;
+          for (const tr of stacks) {
+            tr.hidden = !tr.textContent.toLowerCase().includes(q);
+            if (!tr.hidden) matches++;
+          }
+          count.textContent = q ? '匹配 ' + matches + ' 个槽位' : '';
+        };
+        pane.querySelector('h2').before(search, count);
+      }
       if (to) playerTools(pane, id, ref, to, recovery, file.hash);
     });
   }
@@ -552,7 +665,7 @@
     if (r.snapshotId) return '快照 #' + r.snapshotId;
     if (r.checked != null) return '已校验 ' + r.checked + ' 个对象';
     if (r.deletedBlobs != null) return '回收 ' + humanBytes(r.reclaimedStoredBytes);
-    if (r.changes != null) return r.dimension + ' · #' + r.from + ' → #' + r.to + ' · ' + r.changes + ' 条变化';
+    if (r.changes != null) return dimensionLabel(r.dimension) + ' · #' + r.from + ' → #' + r.to + ' · ' + r.changes + ' 条变化';
     return r.message || '完成';
   }
   function busy() {
@@ -905,6 +1018,7 @@
     pending = null;
     cancelTilesOutside();
     $('previewSection').hidden = true;
+    shownDiff = null;
     $('diffSummary').textContent = '';
     atlas.compared = false;
     atlas.index = null;
@@ -974,7 +1088,7 @@
         for (const d of list) if (!dims.has(d.dimension)) dims.set(d.dimension, d);
       }
       state.dimensions = [...dims.values()];
-      $('selectDim').replaceChildren(...state.dimensions.map((d) => new Option(d.dimension, d.dimension)));
+      updateDimensions();
       if (!dims.has(state.dim)) {
         state.dim = dims.keys().next().value || '';
         state.selectedRect = null;
@@ -1097,7 +1211,7 @@
       $('missing').textContent = summary;
       showConfirmModal(
         reset ? '重置在线区块' : '从 #' + pv.resolvedRef + ' 恢复到在线世界',
-        dim +
+        dimensionLabel(dim) +
           ' · (' +
           [pv.x1, pv.z1] +
           ') → (' +
@@ -1160,7 +1274,9 @@
     const h = canvas.clientHeight || 600;
     state.pxPerChunk = Math.max(0.02, Math.min(24, Math.min(w / spanX, h / spanZ) * 0.85));
   }
+  let shownDiff;
   async function loadDiffSummary() {
+    shownDiff = null;
     const { refA, refB } = state;
     const el = $('diffSummary');
     if (!state.refA || !state.refB || state.refA === state.refB) {
@@ -1169,12 +1285,18 @@
     }
     const d = await api(`/api/diff?a=${encodeURIComponent(state.refA)}&b=${encodeURIComponent(state.refB)}`);
     if (refA !== state.refA || refB !== state.refB) return;
+    shownDiff = {chunkDiffsByDimension: d.chunkDiffsByDimension, envDiff: d.envDiff,
+      added: d.addedFiles.length, modified: d.modifiedFiles.length, deleted: d.deletedFiles.length};
+    renderDiff(shownDiff);
+  }
+  function renderDiff(d) {
+    const el = $('diffSummary');
     const dims = Object.entries(d.chunkDiffsByDimension || {});
     let txt =
       dims.length === 0
         ? '区块无变化'
-        : dims.map(([k, v]) => `${k}: +${v.added} ~${v.modified} -${v.deleted}`).join('\n');
-    txt += `\n文件: +${d.addedFiles.length} ~${d.modifiedFiles.length} -${d.deletedFiles.length}`;
+        : dims.map(([k, v]) => `${dimensionLabel(k)}: +${v.added} ~${v.modified} -${v.deleted}`).join('\n');
+    txt += `\n文件: +${d.added} ~${d.modified} -${d.deleted}`;
     if (
       d.envDiff &&
       (d.envDiff.missingMods.length || d.envDiff.addedMods.length || d.envDiff.changedVersions.length)
@@ -1493,7 +1615,7 @@
     showActivity();
     const count = (rect.x2 - rect.x1 + 1) * (rect.z2 - rect.z1 + 1);
     $('selectionInfo').innerHTML =
-      `<div>维度: <b>${esc(state.dim)}</b></div>` +
+      `<div>维度: <b data-kind="dimension" data-resource="${esc(state.dim)}">${esc(dimensionLabel(state.dim))}</b></div>` +
       `<div>区块范围: <b>(${rect.x1}, ${rect.z1}) → (${rect.x2}, ${rect.z2})</b> (${count} 个区块)</div>` +
       `<div>方块范围: (${rect.x1 * 16}, ${rect.z1 * 16}) → (${rect.x2 * 16 + 15}, ${rect.z2 * 16 + 15})</div>`;
 
@@ -1779,7 +1901,7 @@
       dim = state.dim;
     showConfirmModal(
       '生成清理副本',
-      dim + ' · 从 #' + refs.to + ' 导出，按当前规则重新计算。原世界不变。',
+      dimensionLabel(dim) + ' · 从 #' + refs.to + ' 导出，按当前规则重新计算。原世界不变。',
       () => submit('atlas', { ...refs, dim }),
       '导出副本',
     );

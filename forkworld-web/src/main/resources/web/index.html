@@ -32,6 +32,18 @@
         <span>工作空间　/　<b id="title">概览</b></span
         ><span class="grow"></span>
         <button id="taskStatus" data-page="tasks" hidden></button>
+        <details id="nameSettings">
+          <summary>中文名称</summary>
+          <article>
+            <b>名称与图标</b>
+            <p>已内置常用中文名。导入模组的 zh_cn.json 或 ForkWorld 图鉴可补充名称。文件只在浏览器中读取。</p>
+            <label><input id="rememberNames" type="checkbox" /> 在本机记住名称，图标仅本次有效</label>
+            <p id="catalogCount" aria-live="polite"></p>
+            <button id="loadCatalog" class="primary">导入语言包或图鉴</button>
+            <input type="file" id="catalog" accept=".json" multiple hidden />
+            <button id="clearNames">清除导入</button>
+          </article>
+        </details>
         <button id="btnRefresh" title="刷新数据" data-icon="refresh">刷新</button>
         <button id="btnBackup" class="primary job" hidden>＋ 创建快照</button>
       </header>
@@ -67,9 +79,6 @@
         <div class="inspectBar">
           <label>快照 <select id="playersRef"></select></label>
           <label>对比基准 <select id="playersBase"></select></label>
-          <button id="loadCatalog" title="选择离线 CLI items 生成的 JSON，仅在本页使用">导入本地图鉴</button>
-          <input type="file" id="catalog" accept=".json" multiple hidden />
-          <small id="catalogCount" class="muted"></small>
         </div>
         <p id="recoveryStatus" class="muted"></p>
         <div class="roster">
@@ -203,6 +212,7 @@
       </form>
     </dialog>
     <div id="toast" role="status" hidden></div>
+    <script src="/names.js"></script>
     <script src="/app.js"></script>
   </body>
 </html>

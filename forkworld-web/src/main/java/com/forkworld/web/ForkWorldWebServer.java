@@ -155,7 +155,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
 
         try {
             // Static UI assets served with cookie bootstrap when ?token=... is present
-            if (path.equals("/") || path.equals("/index.html") || path.equals("/app.js") || path.equals("/style.css")) {
+            if (path.equals("/") || path.equals("/index.html") || path.equals("/app.js") || path.equals("/names.js") || path.equals("/style.css")) {
                 String qTok = query.get("token");
                 if (qTok != null && qTok.equals(token)) {
                     ex.getResponseHeaders().add("Set-Cookie",

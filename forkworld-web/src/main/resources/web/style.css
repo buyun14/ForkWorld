@@ -595,3 +595,24 @@ dialog .row {
 .playerRestore button { display: block; margin-top: 12px; }
 #recoveryStatus { overflow-wrap: anywhere; }
 #recoveryStatus button { margin-left: 6px; }
+
+#nameSettings { position: relative; }
+#nameSettings summary { cursor: pointer; padding: 6px 10px; color: var(--accent); white-space: nowrap; }
+#nameSettings[open] summary { background: var(--tint); border-radius: 7px; }
+#nameSettings article {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  z-index: 30;
+  width: 340px;
+  line-height: 1.65;
+  box-shadow: 0 10px 30px #20212b20;
+}
+#nameSettings label { display: flex; gap: 5px; align-items: center; }
+#rememberNames { min-height: auto; }
+#nameSettings b { font-size: 15px; }
+.registryId { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.registryId::before { content: ' · '; }
+.inspectTable td > [data-resource] > .registryId { display: block; }
+.inspectTable td > [data-resource] > .registryId::before { content: none; }
+#profile .itemSearch { width: 100%; margin: 14px 0 0; }
