@@ -67,7 +67,11 @@
         <div class="inspectBar">
           <label>快照 <select id="playersRef"></select></label>
           <label>对比基准 <select id="playersBase"></select></label>
+          <button id="loadCatalog" title="选择离线 CLI items 生成的 JSON，仅在本页使用">导入本地图鉴</button>
+          <input type="file" id="catalog" accept=".json" multiple hidden />
+          <small id="catalogCount" class="muted"></small>
         </div>
+        <p id="recoveryStatus" class="muted"></p>
         <div class="roster">
           <article>
             <input type="search" id="playerSearch" aria-label="搜索玩家" placeholder="搜索 UUID 或当前在线名" />

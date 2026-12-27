@@ -210,7 +210,151 @@
     });
   }
 
+  $('loadCatalog').onclick = () => $('catalog').click();
+  const itemNames = new Map(), itemIcons = new Map();
+  $('catalog').onchange = async e => {
+    try {
+      for (const file of e.target.files) {
+        if (file.size > 64 * 1024 * 1024) throw Error('单份图鉴上限为 64 MiB');
+        const data = JSON.parse(await file.text());
+        if (!data.names || !data.icons) throw Error('请导入 CLI items 生成的图鉴');
+        for (const [id, name] of Object.entries(data.names))
+          if (typeof name === 'string' && name.length <= 160) itemNames.set(id, name);
+        for (const [id, png] of Object.entries(data.icons))
+          if (typeof png === 'string' && png.length <= 44000 && /^iVBORw0KGgo[A-Za-z0-9+/=]+$/.test(png))
+            itemIcons.set(id, png);
+      }
+      $('catalogCount').textContent = itemNames.size + ' 名称 · ' + itemIcons.size + ' 图标';
+      $('playerList').querySelector('[aria-pressed=true]')?.click();
+    } catch (e) { toast(e.message); }
+    finally { e.target.value = ''; }
+  };
+
+  function itemCell(cell, item) {
+    if (!item) return;
+    const icon = itemIcons.get(item.id);
+    if (icon) {
+      const image = document.createElement('img');
+      image.src = 'data:image/png;base64,' + icon;
+      image.alt = '';
+      image.loading = 'lazy';
+      cell.prepend(image);
+    }
+    const parts = Object.entries(item.components || {});
+    if (parts.length) {
+      const info = document.createElement('details');
+      info.innerHTML = '<summary>组件 · ' + parts.length + '</summary>' +
+        parts.map(([k,v]) => '<small>' + esc(k) + ' · ' + esc(v) + '</small>').join('');
+      cell.append(info);
+    }
+  }
+
+  const recoveryPost = data => post('/api/players/recover', data, {'X-ForkWorld-Player': '1'});
+
+  function recoveryStatus(status) {
+    const bar = $('recoveryStatus'), job = status.pending;
+    bar.textContent = status.mode === 'startup' ? '重启时应用 · 计划有效期 24 小时' :
+      status.mode === 'offline' ? '离线恢复 · 确认后立即写入指定世界' : '只读 · 离线恢复需启动 Web 时指定 --player-world';
+    if (status.last) bar.append('　上次启动结果：' + status.last);
+    if (!job) return;
+    bar.append('　待恢复 #' + job.ref + ' · ' + job.uuid + ' · 截止 ' + fmtTime(job.expires) + ' ');
+    const cancel = document.createElement('button');
+    cancel.textContent = '取消计划';
+    cancel.onclick = () => showConfirmModal('取消玩家恢复', job.uuid + ' · #' + job.ref, async () => {
+      await recoveryPost({cancel: job.id});
+      inspectionCache.clear();
+      setupInspection();
+      toast('计划已取消，保护备份保留');
+    }, '取消计划');
+    bar.append(cancel);
+  }
+
+  function playerTools(pane, id, ref, data, recovery, hash) {
+    const trail = document.createElement('div');
+    const history = document.createElement('button');
+    history.textContent = '查看位置轨迹';
+    pane.querySelector('.profileActions').append(history);
+    pane.querySelector('.profileActions').after(trail);
+    const snapshots = new Map(state.snapshots.map(s => [String(s.id), s]));
+    let cursor = String(ref), point = data;
+    history.onclick = async () => {
+      history.disabled = true;
+      const epoch = inspectionEpoch;
+      try {
+        for (let n = 0; n < 5 && snapshots.has(cursor); n++) {
+          const snap = snapshots.get(cursor);
+          if (cursor !== String(ref)) {
+            const next = await api('/api/players/position?ref=' + cursor + '&uuid=' + id + '&previous=' + hash);
+            if (!next.unchanged) {
+              point = next.point;
+              hash = next.hash;
+            }
+          }
+          if (epoch !== inspectionEpoch || !pane.contains(trail)) return;
+          const line = document.createElement('div');
+          line.textContent = '#' + cursor + ' · ' + fmtTime(snap.createdAtMillis) + '　' +
+            (point.Dimension || '未知维度') + '　' + (point.Pos?.map(Math.floor).join(' / ') || '未知位置');
+          trail.append(line);
+          cursor = String(snap.parentId);
+          if (snapshots.has(cursor)) await new Promise(resolve => setTimeout(resolve, 120));
+          if (epoch !== inspectionEpoch) return;
+        }
+        history.textContent = snapshots.has(cursor) ? '再读 5 个历史点' : '已到可用历史起点';
+      } catch (e) { toast('轨迹暂停 · ' + e.message); }
+      finally { history.disabled = !snapshots.has(cursor); }
+    };
+    if (recovery.mode === 'disabled' || recovery.pending) return;
+    const form = document.createElement('details');
+    form.className = 'playerRestore';
+    form.innerHTML = '<summary>从快照 #' + ref + ' 选择恢复项</summary>' +
+      '<p>以下选项以当前磁盘原档为目标。对比基准只用于查看，不参与写入。</p>' +
+      '<label><input type="checkbox" name="xp">经验等级与进度</label>' +
+      '<label><input type="checkbox" name="position">维度与位置</label>' +
+      '<label><input type="checkbox" name="allEnder">整个末影箱（含清空）</label>';
+    for (const [key, name, title] of [['Inventory','inventory','背包'],['EnderItems','ender','末影箱']]) {
+      if (!Array.isArray(data[key]) || !data[key].length) continue;
+      const group = document.createElement('fieldset');
+      group.innerHTML = '<legend>' + title + ' · 选择来源槽位</legend>';
+      for (const i of data[key]) {
+        if (!Number.isInteger(i.Slot)) continue;
+        const label = document.createElement('label');
+        label.innerHTML = '<input type="checkbox" name="' + name + '" value="' + i.Slot + '">';
+        label.append(i.Slot + ' · ' + (itemNames.get(i.id) || i.id) + ' × ' + (i.count ?? i.Count ?? 1));
+        group.append(label);
+      }
+      form.append(group);
+    }
+    const all = form.querySelector('[name=allEnder]');
+    all.onchange = () => form.querySelectorAll('[name=ender]').forEach(input => input.disabled = all.checked);
+    const btn = document.createElement('button');
+    btn.textContent = '预览磁盘变更';
+    btn.className = 'primary';
+    form.append(btn);
+    trail.after(form);
+    btn.onclick = async () => {
+      const slots = key => [...form.querySelectorAll('[name=' + key + ']:checked')].map(el => Number(el.value));
+      const selection = {inventory:slots('inventory'), ender:slots('ender'), allEnder:all.checked,
+        xp:form.querySelector('[name=xp]').checked, position:form.querySelector('[name=position]').checked};
+      btn.disabled = true;
+      try {
+        const plan = await recoveryPost({uuid:id, ref:Number(ref), selection});
+        if (!pane.contains(form) || page !== 'players') return;
+        const warning = '恢复可能覆盖物品或复制已转移的物品。' + (selection.position ? '位置不检查地形安全。' : '') +
+          (plan.scheduled ? '请保持玩家离线，重启时再次核验。' : '离线模式无法核实运行环境，请确认世界与模组匹配。');
+        showConfirmModal('确认恢复 · #' + ref, [id, plan.world, '当前原档 ' + plan.original.slice(0,12),
+          ...plan.changes, warning, '确认后保存原档。预览有效期 90 秒。'].join('\n'), async () => {
+          const result = await recoveryPost({token:plan.token});
+          inspectionCache.clear();
+          setupInspection();
+          toast((result.scheduled ? '已安排下次启动恢复' : '已恢复') + ' · 保护备份 ' + result.backup, 12000);
+        }, plan.scheduled ? '备份并安排恢复' : '备份并立即恢复', [], true);
+      } catch (e) { toast(e.message); }
+      finally { btn.disabled = false; }
+    };
+  }
+
   function loadPlayers(ref, base) {
+    $('recoveryStatus').replaceChildren();
     const list = $('playerList'), count = $('playerCount'), search = $('playerSearch');
     list.onclick = null;
     list.replaceChildren();
@@ -222,6 +366,7 @@
       if (!current()) return;
       const from = base ? await readInspection('players', '/api/players?ref=' + base) : {players: []};
       if (!current()) return;
+      recoveryStatus(to.recovery);
       const index = data => new Map(data.players.map(p => [p.uuid, p]));
       const a = index(from), b = index(to);
       const ids = [...new Set([...b.keys(), ...a.keys()])];
@@ -245,7 +390,7 @@
         if (!id) limit += 100;
         else {
           selected = id;
-          profile(id, ref, b.get(id), base, a.get(id));
+          profile(id, ref, b.get(id), base, a.get(id), to.recovery);
         }
         render();
       };
@@ -253,7 +398,7 @@
       render();
     });
   }
-  function profile(id, ref, file, base, old) {
+  function profile(id, ref, file, base, old, recovery) {
     const pane = $('profile');
     const url = r => '?ref=' + r + '&uuid=' + id;
     inspect(pane, async current => {
@@ -280,16 +425,25 @@
           return new Map((Array.isArray(p?.[key]) ? p[key] : []).map(i => [i.Slot, i]));
         }
         const a = slots(from), b = slots(to);
-        const label = i => i && (i.id || '?') + ' × ' + (i.count ?? i.Count ?? 1);
-        const rows = [...new Set([...a.keys(), ...b.keys()])].sort((x,y) => x-y).map(slot => {
+        const label = i => i && (itemNames.has(i.id) ? itemNames.get(i.id) + ' · ' : '') + (i.id || '?') + ' × ' + (i.count ?? i.Count ?? 1);
+        const ordered = [...new Set([...a.keys(), ...b.keys()])].sort((x,y) => x-y);
+        const rows = ordered.map(slot => {
           const x = a.get(slot), y = b.get(slot), changed = x?.hash !== y?.hash;
           return row(changed && both && label(x) === label(y) ? slot + ' · 数据变化' : slot,
             label(x), label(y), changed);
         });
-        return rows.length ? table(heading('槽位'), rows) : '无物品记录';
+        if (!rows.length) return '无物品记录';
+        const host = document.createElement('div');
+        host.innerHTML = table(heading('槽位'), rows);
+        host.querySelectorAll('tbody tr').forEach((tr, index) => {
+          const slot = ordered[index];
+          if (both) itemCell(tr.cells[1], a.get(slot));
+          itemCell(tr.cells[both ? 2 : 1], b.get(slot));
+        });
+        return host.innerHTML;
       }
       pane.innerHTML = '<b>' + esc(id) + '</b><p class="muted">' + esc((file || old).path) +
-        ' · 原档包含私人数据，请妥善保管。恢复前请停服并备份。</p><div class="profileActions"></div>';
+        ' · 原档包含私人数据，请妥善保管。手动替换原档前请停服并备份。</p><div class="profileActions"></div>';
       for (const r of [file && ref, old && base].filter(Boolean)) {
         const button = document.createElement('button');
         button.textContent = '导出 #' + r + ' 原档';
@@ -311,6 +465,7 @@
       pane.insertAdjacentHTML('beforeend', table(heading('玩家'), fields.map(([name, get]) =>
         row(name, get(from), get(to)))) + '<h2>背包</h2>' + inventory('Inventory') +
         '<h2>末影箱</h2>' + inventory('EnderItems'));
+      if (to) playerTools(pane, id, ref, to, recovery, file.hash);
     });
   }
 
