@@ -37,6 +37,12 @@ public interface WebServerBridge {
     ) {
     }
 
+    default com.forkworld.core.model.EnvironmentManifest currentEnvironment() {
+        return com.forkworld.core.model.EnvironmentManifest.unknown();
+    }
+
+    default Map<String,String> onlinePlayers() { return Map.of(); }
+
     boolean isOnlineServer();
 
     Map<String, Object> getLiveServerStatus();

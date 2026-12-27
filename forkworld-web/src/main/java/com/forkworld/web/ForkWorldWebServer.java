@@ -247,7 +247,46 @@ public final class ForkWorldWebServer implements AutoCloseable {
         }
     }
 
+    private final java.util.concurrent.Semaphore inspection = new java.util.concurrent.Semaphore(1);
+
+    private void inspect(HttpExchange ex, String path, Map<String,String> q) throws IOException {
+        ex.getResponseHeaders().set("Cache-Control", "private, no-store");
+        if (!inspection.tryAcquire()) {
+            sendJson(ex, 429, Map.of("error", "正在读取其他快照，请稍后再试"));
+            return;
+        }
+        boolean download = path.equals("/api/players/export");
+        byte[] result;
+        try {
+            var reader = new com.forkworld.core.engine.SnapshotInspector(repository.dbPath());
+            String ref = requireParam(q, "ref");
+            if (path.equals("/api/environment")) {
+                if ("live".equals(ref) && bridge == null) throw new IllegalArgumentException("离线仓库没有运行环境");
+                result = jsonBytes("live".equals(ref) ? bridge.currentEnvironment() : reader.environment(Long.parseLong(ref)));
+            } else if (download || q.containsKey("uuid")) {
+                String uuid = requireParam(q, "uuid");
+                byte[] file = reader.playerData(Long.parseLong(ref), uuid);
+                if (download) {
+                    ex.getResponseHeaders().set("Content-Disposition", "attachment; filename=" + uuid + ".dat");
+                    result = file;
+                } else result = jsonBytes(PlayerPreview.parse(file));
+            } else {
+                result = jsonBytes(Map.of("players", reader.players(Long.parseLong(ref)),
+                        "online", bridge == null ? Map.of() : bridge.onlinePlayers()));
+            }
+        } finally {
+            inspection.release();
+        }
+        if (download) sendBytes(ex, 200, "application/octet-stream", result);
+        else sendJsonBytes(ex, result);
+    }
+
     private void handleApi(HttpExchange ex, String method, String path, Map<String, String> q) throws IOException {
+        if (method.equals("GET") && (path.equals("/api/environment") || path.equals("/api/players")
+                || path.equals("/api/players/export"))) {
+            inspect(ex, path, q);
+            return;
+        }
         if (path.equals("/api/tasks") && method.equals("GET")) {
             sendJson(ex,200,q.containsKey("analysis") ? tasks.analysis(q.get("analysis")) :
                     q.containsKey("id") ? tasks.task(q.get("id")) : tasks.list());

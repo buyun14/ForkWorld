@@ -117,7 +117,11 @@ public final class OnlineBackupCoordinator {
             return webServer.accessUrl();
         }
         String tok = resolveWebToken();
+        var environment = ModEnvironmentCollector.collect();
         WebServerBridge bridge = new WebServerBridge() {
+            @Override public EnvironmentManifest currentEnvironment() { return environment; }
+            @Override public Map<String,String> onlinePlayers() { return playerNames; }
+
             @Override
             public boolean isOnlineServer() {
                 return server != null;
@@ -195,6 +199,7 @@ public final class OnlineBackupCoordinator {
         if (webServer != null) {
             webServer.close();
             webServer = null;
+            playerNames = Map.of();
         }
     }
 
@@ -264,6 +269,7 @@ public final class OnlineBackupCoordinator {
         server = null;
     }
 
+    private volatile Map<String,String> playerNames = Map.of();
     private long atlasTicks;
     private final AtomicBoolean flushing = new AtomicBoolean();
 
@@ -273,6 +279,12 @@ public final class OnlineBackupCoordinator {
     }
 
     public void onServerTick(MinecraftServer srv) {
+        if (webServer != null && atlasTicks % 100 == 0) {
+            var names = new HashMap<String,String>();
+            for (var player : srv.getPlayerList().getPlayers())
+                names.put(player.getUUID().toString(), player.getName().getString());
+            playerNames = Map.copyOf(names);
+        }
         if (repository!=null && ++atlasTicks%200==0 && repository.policies().dirty() && flushing.compareAndSet(false,true)) {
             var policies=repository.policies();
             worker.submit(() -> {
