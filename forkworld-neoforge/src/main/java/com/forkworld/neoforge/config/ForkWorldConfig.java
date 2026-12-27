@@ -17,6 +17,7 @@ public final class ForkWorldConfig {
     public static final ModConfigSpec.BooleanValue BACKUP_ON_LAST_PLAYER_LEAVE;
     public static final ModConfigSpec.IntValue ZSTD_LEVEL;
     public static final ModConfigSpec.IntValue MAX_SNAPSHOTS_PER_BRANCH;
+    public static final ModConfigSpec.BooleanValue COMPACT_AFTER_AUTO_PRUNE;
     public static final ModConfigSpec.IntValue CHECKPOINT_INTERVAL;
     public static final ModConfigSpec.BooleanValue USE_MIXIN_DIRTY_TRACKING;
 
@@ -76,6 +77,10 @@ public final class ForkWorldConfig {
         MAX_SNAPSHOTS_PER_BRANCH = b
                 .comment("Legacy simple cap; 0 disables it in favor of GFS [retention] policy.")
                 .defineInRange("maxSnapshotsPerBranch", 0, 0, 10000);
+        COMPACT_AFTER_AUTO_PRUNE = b
+                .comment("After automatic pruning and GC, run SQLite incremental vacuum to shrink the database.",
+                        "Leave off on HDDs to reuse freed pages and avoid extra page moves. Manual GC is unchanged.")
+                .define("compactAfterAutoPrune", false);
         USE_MIXIN_DIRTY_TRACKING = b
                 .comment("Use RegionFile Mixin dirty chunk tracking (compatible with Vanilla and C2ME).")
                 .define("useMixinDirtyTracking", true);

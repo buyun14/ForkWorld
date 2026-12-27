@@ -451,6 +451,7 @@ public final class OnlineBackupCoordinator {
                                 try { repository.policies().runDue(System.currentTimeMillis(), res.snapshotId(), exportDir); }
                                 catch (Exception e) { LOGGER.warn("Atlas export failed",e); }
                             }
+                            long pruneStart = System.nanoTime();
                             int pruned = 0;
                             int maxKeep = ForkWorldConfig.MAX_SNAPSHOTS_PER_BRANCH.get();
                             if (maxKeep > 0) {
@@ -464,9 +465,12 @@ public final class OnlineBackupCoordinator {
                             );
                             pruned += repository.pruneWithPolicy(branch, policy);
                             if (pruned > 0) {
-                                GcStats gc = repository.gc(false);
-                                LOGGER.info("[ForkWorld] Auto-pruned {} old snapshot(s), GC reclaimed {} bytes",
-                                        pruned, gc.reclaimedStoredBytes());
+                                long gcStart = System.nanoTime();
+                                boolean compact = ForkWorldConfig.COMPACT_AFTER_AUTO_PRUNE.get();
+                                GcStats gc = repository.gcAfterPrune(compact);
+                                LOGGER.info("[ForkWorld] Snapshot #{}: auto-pruned {} in {} ms, GC freed {} logical bytes in {} ms (compact={})",
+                                        res.snapshotId(), pruned, TimeUnit.NANOSECONDS.toMillis(gcStart - pruneStart),
+                                        gc.reclaimedStoredBytes(), TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - gcStart), compact);
                             }
                         }
                         if (webServer != null) {

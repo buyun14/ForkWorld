@@ -215,8 +215,14 @@ public final class SqliteBlobStore implements BlobStore {
         return new VerifyReport(checked, valid, corrupt, missing, rawBytesChecked, System.currentTimeMillis() - start, errors);
     }
 
+    public enum Compaction { REUSE, INCREMENTAL, FULL }
+
     @Override
     public GcStats deleteUnreferenced(Set<ByteArrayKey> reachableHashes, boolean vacuum) throws IOException {
+        return deleteUnreferenced(reachableHashes, vacuum ? Compaction.FULL : Compaction.INCREMENTAL);
+    }
+
+    public GcStats deleteUnreferenced(Set<ByteArrayKey> reachableHashes, Compaction compaction) throws IOException {
         long start = System.currentTimeMillis();
         long dbBefore = db.dbFileBytes();
         long totalBefore = 0;
@@ -260,10 +266,10 @@ public final class SqliteBlobStore implements BlobStore {
 
             if (deleted > 0) {
                 try (Statement st = conn.createStatement()) {
-                    if (vacuum) {
-                        st.execute("VACUUM");
-                    } else {
-                        st.execute("PRAGMA incremental_vacuum");
+                    switch (compaction) {
+                        case FULL -> st.execute("VACUUM");
+                        case INCREMENTAL -> st.execute("PRAGMA incremental_vacuum");
+                        case REUSE -> { /* Keep freed pages for subsequent snapshots. */ }
                     }
                     st.execute("PRAGMA wal_checkpoint(TRUNCATE)");
                 }

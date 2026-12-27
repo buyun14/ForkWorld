@@ -993,6 +993,14 @@ public final class ForkWorldRepository implements AutoCloseable {
     }
 
     public synchronized GcStats gc(boolean vacuum) throws IOException {
+        return gc(vacuum ? SqliteBlobStore.Compaction.FULL : SqliteBlobStore.Compaction.INCREMENTAL);
+    }
+
+    public synchronized GcStats gcAfterPrune(boolean compact) throws IOException {
+        return gc(compact ? SqliteBlobStore.Compaction.INCREMENTAL : SqliteBlobStore.Compaction.REUSE);
+    }
+
+    private GcStats gc(SqliteBlobStore.Compaction compaction) throws IOException {
         Set<ByteArrayKey> reachable = new HashSet<>();
         try (Statement st = db.connection().createStatement()) {
             try (ResultSet rs = st.executeQuery("SELECT DISTINCT blob_hash FROM chunk_deltas WHERE blob_hash IS NOT NULL")) {
@@ -1009,7 +1017,7 @@ public final class ForkWorldRepository implements AutoCloseable {
             throw new IOException("Failed to collect reachable blob hashes for GC", e);
         }
         invalidateAggregates();
-        return blobStore.deleteUnreferenced(reachable, vacuum);
+        return blobStore.deleteUnreferenced(reachable, compaction);
     }
 
     public synchronized int pruneBranch(String branch, int keepLatest) throws IOException {
