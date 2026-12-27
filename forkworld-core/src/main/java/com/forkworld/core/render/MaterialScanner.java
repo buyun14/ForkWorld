@@ -185,6 +185,7 @@ public final class MaterialScanner implements AutoCloseable {
             }
         } else jars = List.of(source);
         Map<String,String> names = new TreeMap<>(), icons = new TreeMap<>();
+        Map<String,String> dimensions = new TreeMap<>(), entities = new TreeMap<>(), components = new TreeMap<>();
         long available = 24L << 20;
         for (var jar : jars) {
             try (var scan = new MaterialScanner()) {
@@ -194,12 +195,19 @@ public final class MaterialScanner implements AutoCloseable {
                         try {
                             for (var pair : scan.json(path).entrySet()) {
                                 String[] parts = pair.getKey().split("\\.", 3);
-                                if (parts.length != 3 || !Set.of("block","item").contains(parts[0])
-                                        || !pair.getValue().isJsonPrimitive()) continue;
+                                if (parts.length != 3 || !pair.getValue().isJsonPrimitive()) continue;
+                                var labels = switch (parts[0]) {
+                                    case "item", "block" -> names;
+                                    case "dimension", "planet" -> dimensions;
+                                    case "entity" -> entities;
+                                    case "component", "data_component_type" -> components;
+                                    default -> null;
+                                };
+                                if (labels == null) continue;
                                 String key = parts[1] + ":" + parts[2], text = pair.getValue().getAsString();
-                                if (text.length() > 160 || names.size() >= 60000) continue;
-                                if (path.endsWith("zh_cn.json")) names.put(key, text);
-                                else names.putIfAbsent(key, text);
+                                if (text.length() > 160 || labels.size() >= 60000) continue;
+                                if (path.endsWith("zh_cn.json")) labels.put(key, text);
+                                else labels.putIfAbsent(key, text);
                             }
                         } catch (IOException | RuntimeException bad) {
                             LOG.warn("Skipping unreadable translations: {}", path);
@@ -230,9 +238,11 @@ public final class MaterialScanner implements AutoCloseable {
                 throw new InterruptedIOException();
             }
         }
-        if (names.isEmpty() && icons.isEmpty()) throw new IOException("No item assets found");
+        if (names.isEmpty() && icons.isEmpty() && dimensions.isEmpty() && entities.isEmpty() && components.isEmpty())
+            throw new IOException("No item or language assets found");
         try (var out = Files.newBufferedWriter(output, StandardOpenOption.CREATE_NEW)) {
-            GSON.toJson(Map.of("names", names, "icons", icons), out);
+            GSON.toJson(Map.of("names", names, "icons", icons, "dimensions", dimensions,
+                    "entities", entities, "components", components), out);
         }
     }
 

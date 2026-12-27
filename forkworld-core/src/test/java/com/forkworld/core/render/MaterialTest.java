@@ -72,14 +72,23 @@ class MaterialTest {
         Path jar = tmp.resolve("items.jar"), catalog = tmp.resolve("items.json");
         try (var zip = new ZipOutputStream(Files.newOutputStream(jar))) {
             entry(zip,"lang/en_us", "{\"item.test.key\":\"Key\"}");
-            entry(zip,"lang/zh_cn", "{\"item.test.key\":\"钥匙\"}");
+            entry(zip,"lang/zh_cn", """
+                    {"item.test.key":"钥匙","dimension.test.key":"钥匙世界","entity.test.key":"钥匙精灵",
+                     "planet.test.moon":"卫星","data_component_type.test.fuel":"燃料"}
+                    """);
             zip.putNextEntry(new ZipEntry("assets/test/textures/item/key.png"));
             ImageIO.write(new BufferedImage(16,16,BufferedImage.TYPE_INT_ARGB), "png", zip);
             zip.closeEntry();
         }
         MaterialScanner.itemCatalog(jar, catalog, 0);
         String text = Files.readString(catalog);
-        assertTrue(text.contains("钥匙") && text.contains("iVBOR"));
+        var data = com.google.gson.JsonParser.parseString(text).getAsJsonObject();
+        assertEquals("钥匙", data.getAsJsonObject("names").get("test:key").getAsString());
+        assertEquals("钥匙世界", data.getAsJsonObject("dimensions").get("test:key").getAsString());
+        assertEquals("卫星", data.getAsJsonObject("dimensions").get("test:moon").getAsString());
+        assertEquals("钥匙精灵", data.getAsJsonObject("entities").get("test:key").getAsString());
+        assertEquals("燃料", data.getAsJsonObject("components").get("test:fuel").getAsString());
+        assertTrue(text.contains("iVBOR"));
         assertThrows(FileAlreadyExistsException.class, () -> MaterialScanner.itemCatalog(jar,catalog,0));
     }
 
