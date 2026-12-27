@@ -10,6 +10,7 @@ import com.forkworld.core.model.DiffResult;
 import com.forkworld.core.model.EnvironmentManifest;
 import com.forkworld.core.model.GcStats;
 import com.forkworld.core.model.RestoreResult;
+import com.forkworld.core.model.RetentionPolicy;
 import com.forkworld.core.model.VerifyReport;
 import com.forkworld.core.scanner.DirtyHint;
 import org.junit.jupiter.api.Test;
@@ -178,6 +179,134 @@ class ForkWorldRepositoryTest {
             VerifyReport rep = repo.verify(null);
             assertFalse(rep.ok(), "Verify must catch corrupted blob");
             assertEquals(1, rep.corruptBlobs());
+        }
+    }
+
+    private static AnvilRegionReader.ChunkEntry chunk(int slot, int stamp) {
+        return new AnvilRegionReader.ChunkEntry(slot, AnvilCompression.ZLIB, stamp, new byte[]{(byte) stamp});
+    }
+
+    @Test
+    void pruneDeltaPreservesForksTombstonesAndCachedHead(@TempDir Path tmp) throws Exception {
+        Path world = tmp.resolve("world");
+        Path db = tmp.resolve("repository.db");
+        String path = "dimensions/minecraft/overworld/region/r.0.0.mca";
+        Path region = world.resolve(path);
+        var main = BackupOptions.defaults("main", "");
+        try (var repo = ForkWorldRepository.open(db)) {
+            writeFile(world.resolve("old.dat"), "base");
+            AnvilRegionWriter.writeRegion(region, Map.of(0, chunk(0, 10), 1, chunk(1, 10), 2, chunk(2, 10)));
+            repo.backup(world, main, null, null);
+            repo.createTag("baseline", "1", "");
+            Files.delete(world.resolve("old.dat"));
+            writeFile(world.resolve("new.dat"), "middle");
+            writeFile(world.resolve("only-middle.dat"), "orphan");
+            AnvilRegionWriter.writeRegion(region, Map.of(1, chunk(1, 20), 2, chunk(2, 10)));
+            repo.backup(world, main, null, null);
+            repo.createBranch("fork", "2", "");
+            Files.delete(world.resolve("only-middle.dat"));
+            repo.backup(world, BackupOptions.defaults("fork", ""), null, null);
+            writeFile(world.resolve("new.dat"), "newest!");
+            AnvilRegionWriter.writeRegion(region, Map.of(1, chunk(1, 30), 2, chunk(2, 10), 3, chunk(3, 30)));
+            repo.backup(world, main, null, null);
+            assertEquals(1, repo.pruneWithPolicy("main", new RetentionPolicy(1, 0, 0, 0)));
+            assertEquals(1, repo.gcAfterPrune(false).deletedBlobs());
+        }
+        try (var repo = ForkWorldRepository.open(db)) {
+            for (String branch : new String[]{"main", "fork"}) {
+                boolean fork = branch.equals("fork");
+                var head = repo.resolveSnapshotInfo(branch);
+                assertEquals(1L, head.parentId());
+                assertFalse(head.isCheckpoint());
+                Path out = tmp.resolve(branch);
+                repo.restore(branch, out, null);
+                assertFalse(Files.exists(out.resolve("old.dat")));
+                assertFalse(Files.exists(out.resolve("only-middle.dat")));
+                assertEquals(fork ? "middle" : "newest!", Files.readString(out.resolve("new.dat")));
+                var chunks = AnvilRegionReader.readChunks(out.resolve(path), null).chunks();
+                assertFalse(chunks.containsKey(0));
+                assertEquals(fork ? 20 : 30, chunks.get(1).timestamp());
+                assertEquals(10, chunks.get(2).timestamp());
+                assertEquals(!fork, chunks.containsKey(3));
+            }
+            var result = repo.backup(world, main, null, null);
+            assertEquals(1, result.skippedMcaFiles());
+            assertEquals(1, result.skippedRegularFiles());
+            assertEquals(0, result.readChunks());
+            assertTrue(repo.verify(null).ok());
+        }
+    }
+
+    @Test
+    void checkpointsAreIndependentAndRewindingHeadInvalidatesCache(@TempDir Path tmp) throws Exception {
+        Path world = tmp.resolve("world"), db = tmp.resolve("repository.db");
+        var main = BackupOptions.defaults("main", "");
+        try (var repo = ForkWorldRepository.open(db)) {
+            writeFile(world.resolve("a.dat"), "a");
+            repo.backup(world, main, null, null);
+            writeFile(world.resolve("b.dat"), "b");
+            repo.backup(world, main, null, null);
+            Files.delete(world.resolve("b.dat"));
+            repo.backup(world, new BackupOptions("main", "manual", "", false, 3, 1), null, null);
+            repo.deleteSnapshot("2");
+            repo.restore("3", tmp.resolve("out"), null);
+            assertFalse(Files.exists(tmp.resolve("out/b.dat")));
+            assertTrue(repo.resolveSnapshotInfo("3").isCheckpoint());
+            assertEquals(1L, repo.resolveSnapshotInfo("3").parentId());
+            writeFile(world.resolve("a.dat"), "different");
+            var changed = repo.backup(world, main, null, null);
+            repo.deleteSnapshot(Long.toString(changed.snapshotId()));
+            var again = repo.backup(world, main, null, null);
+            assertEquals(0, again.skippedRegularFiles());
+            assertEquals(1, again.changedRegularFiles());
+        }
+    }
+
+    @Test
+    void unchangedCacheRowsAreNeverRewrittenAndExplicitScanStillReads(@TempDir Path tmp) throws Exception {
+        Path world = tmp.resolve("world"), db = tmp.resolve("repository.db");
+        var main = BackupOptions.defaults("main", "");
+        String path = "dimensions/minecraft/overworld/region/r.0.0.mca";
+        AnvilRegionWriter.writeRegion(world.resolve(path), Map.of(0, chunk(0, 1)));
+        writeFile(world.resolve("a.dat"), "a");
+        try (var repo = ForkWorldRepository.open(db);
+             var c = DriverManager.getConnection("jdbc:sqlite:" + db);
+             var st = c.createStatement()) {
+            repo.backup(world, main, null, null);
+            for (String op : new String[]{"UPDATE", "DELETE", "INSERT"}) {
+                st.execute("CREATE TRIGGER reject_" + op + " BEFORE " + op
+                        + " ON scan_cache BEGIN SELECT RAISE(ABORT, 'unexpected cache write'); END");
+            }
+            assertEquals(1, repo.backup(world, main, null, null).skippedMcaFiles());
+            BitSet dirty = new BitSet();
+            dirty.set(0);
+            var hint = new DirtyHint(false, Map.of(path, dirty), Map.of());
+            assertEquals(1, repo.backup(world, main, hint, null).readChunks());
+            for (String op : new String[]{"UPDATE", "DELETE", "INSERT"}) st.execute("DROP TRIGGER reject_" + op);
+            var full = repo.backup(world, new BackupOptions("main", "manual", "", true, 3, 50), null, null);
+            assertEquals(1, full.readChunks());
+            assertEquals(0, full.skippedRegularFiles());
+            Files.delete(world.resolve(path));
+            repo.backup(world, main, null, null);
+            try (var rs = st.executeQuery("SELECT count(*) FROM scan_cache WHERE mca_header IS NOT NULL")) {
+                assertTrue(rs.next());
+                assertEquals(0, rs.getInt(1));
+            }
+        }
+    }
+
+
+    @Test
+    void capturedBytesCannotMaskSameLengthDiskChange(@TempDir Path tmp) throws Exception {
+        Path world = tmp.resolve("world");
+        writeFile(world.resolve("level.dat"), "disk");
+        try (var repo = ForkWorldRepository.open(tmp.resolve("repository.db"))) {
+            var main = BackupOptions.defaults("main", "");
+            var hint = new DirtyHint(false, Map.of(), Map.of("level.dat", "snap".getBytes(StandardCharsets.UTF_8)));
+            repo.backup(world, main, hint, null);
+            assertEquals(1, repo.backup(world, main, null, null).changedRegularFiles());
+            repo.restore("main", tmp.resolve("recovered"), null);
+            assertEquals("disk", Files.readString(tmp.resolve("recovered/level.dat")));
         }
     }
 

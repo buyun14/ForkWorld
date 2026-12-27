@@ -221,7 +221,7 @@ public final class ForkWorldRepository implements AutoCloseable {
             Map<String, CachedEntry> scanCache = useScanCache ? loadScanCache(branch) : new HashMap<>();
 
             // Pre-load known blob hashes so we skip Zstd recompression and redundant DB lookups
-            Set<ByteArrayKey> knownBlobs = loadAllBlobHashes();
+            Map<ByteArrayKey, Integer> blobRawSizes = loadAllBlobRawSizes();
 
             WorldLayoutScanner.ScanResult scan = WorldLayoutScanner.scan(normalizedWorld, db.dbPath());
             long now = System.currentTimeMillis();
@@ -269,14 +269,15 @@ public final class ForkWorldRepository implements AutoCloseable {
                     byte[] data = preCaptured != null ? preCaptured : Files.readAllBytes(sf.absPath());
                     rawBytesProcessed += data.length;
                     ByteArrayKey hash = SqliteBlobStore.sha256(data);
-                    if (knownBlobs.add(hash)) {
+                    if (blobRawSizes.putIfAbsent(hash, data.length) == null) {
                         SqliteBlobStore.EncodedBlob enc = SqliteBlobStore.encode(data, options.zstdLevel());
                         newBlobs.add(enc);
                         newBlobsStored++;
                         newStoredBytes += enc.storedSize();
                     }
                     curRef = new FileRef(hash, data.length, sf.mtimeMillis());
-                    nextScanCache.put(rel, new CachedEntry(sf.mtimeMillis(), data.length, null));
+                    // Barrier bytes can predate the stat above. Do not cache that mixed pair.
+                    if (preCaptured == null) nextScanCache.put(rel, new CachedEntry(sf.mtimeMillis(), data.length, null));
                 }
 
                 currentState.files.put(rel, curRef);
@@ -296,7 +297,7 @@ public final class ForkWorldRepository implements AutoCloseable {
                 byte[] data = entry.getValue();
                 rawBytesProcessed += data.length;
                 ByteArrayKey hash = SqliteBlobStore.sha256(data);
-                if (knownBlobs.add(hash)) {
+                if (blobRawSizes.putIfAbsent(hash, data.length) == null) {
                     SqliteBlobStore.EncodedBlob enc = SqliteBlobStore.encode(data, options.zstdLevel());
                     newBlobs.add(enc);
                     newBlobsStored++;
@@ -305,7 +306,6 @@ public final class ForkWorldRepository implements AutoCloseable {
                 FileRef parentRef = parentState.files.get(rel);
                 FileRef curRef = new FileRef(hash, data.length, now);
                 currentState.files.put(rel, curRef);
-                nextScanCache.put(rel, new CachedEntry(now, data.length, null));
                 boolean differs = parentRef == null || !parentRef.hash().equals(curRef.hash());
                 if (differs) {
                     changedReg++;
@@ -333,7 +333,6 @@ public final class ForkWorldRepository implements AutoCloseable {
                 Map<Integer, ChunkRef> parentRegion = parentState.chunks.getOrDefault(rel, Collections.emptyMap());
                 CachedEntry cached = scanCache.get(rel);
                 BitSet mixinDirtySlots = hint.dirtyMcaSlots().get(rel);
-                boolean mixinSaysClean = !hint.fullScanRequired() && parentId != null && mixinDirtySlots == null;
 
                 boolean metadataMatches = cached != null
                         && cached.mtimeMillis() == sf.mtimeMillis()
@@ -341,14 +340,14 @@ public final class ForkWorldRepository implements AutoCloseable {
                         && cached.mcaHeader() != null;
 
                 // Fast skip: untouched region file
-                if (useScanCache && metadataMatches && (hint.fullScanRequired() || mixinSaysClean)) {
+                if (useScanCache && metadataMatches && mixinDirtySlots == null) {
                     skippedMca++;
                     nextScanCache.put(rel, cached);
                     if (!parentRegion.isEmpty()) {
-                        Map<Integer, ChunkRef> copied = new HashMap<>(parentRegion);
-                        currentState.chunks.put(rel, copied);
+                        // Neither state mutates this region again during the backup.
+                        currentState.chunks.put(rel, parentRegion);
                         if (isCheckpoint) {
-                            for (Map.Entry<Integer, ChunkRef> ce : copied.entrySet()) {
+                            for (Map.Entry<Integer, ChunkRef> ce : parentRegion.entrySet()) {
                                 ChunkRef r = ce.getValue();
                                 chunkDeltaRows.add(new Object[]{rel, ce.getKey(), 0, r.hash().bytes(), r.origCodec(), r.timestamp()});
                             }
@@ -412,7 +411,7 @@ public final class ForkWorldRepository implements AutoCloseable {
                     readChunks++;
                     rawBytesProcessed += ce.rawBytes().length;
                     ByteArrayKey hash = SqliteBlobStore.sha256(ce.rawBytes());
-                    boolean isNewBlob = knownBlobs.add(hash);
+                    boolean isNewBlob = blobRawSizes.putIfAbsent(hash, ce.rawBytes().length) == null;
                     if (isNewBlob) {
                         SqliteBlobStore.EncodedBlob enc = SqliteBlobStore.encode(ce.rawBytes(), options.zstdLevel());
                         newBlobs.add(enc);
@@ -451,10 +450,6 @@ public final class ForkWorldRepository implements AutoCloseable {
 
             // 3. Compute strong snapshot identity metadata
             String contentHash = computeContentHash(currentState);
-            Map<ByteArrayKey, Integer> blobRawSizes = loadAllBlobRawSizes();
-            for (SqliteBlobStore.EncodedBlob enc : newBlobs) {
-                blobRawSizes.put(enc.hash(), enc.rawSize());
-            }
             long logicalBytes = 0L;
             long chunkCount = 0L;
             for (FileRef fr : currentState.files.values()) {
@@ -591,31 +586,7 @@ public final class ForkWorldRepository implements AutoCloseable {
                 }
             }
 
-            // Replace scan_cache for this branch
-            try (PreparedStatement del = conn.prepareStatement("DELETE FROM scan_cache WHERE branch = ?")) {
-                del.setString(1, branch);
-                del.executeUpdate();
-            }
-            if (!nextScanCache.isEmpty()) {
-                try (PreparedStatement ins = conn.prepareStatement("""
-                        INSERT INTO scan_cache(branch, rel_path, mtime_millis, file_size, mca_header)
-                        VALUES (?, ?, ?, ?, ?)
-                        """)) {
-                    for (Map.Entry<String, CachedEntry> e : nextScanCache.entrySet()) {
-                        ins.setString(1, branch);
-                        ins.setString(2, e.getKey());
-                        ins.setLong(3, e.getValue().mtimeMillis());
-                        ins.setLong(4, e.getValue().fileSize());
-                        if (e.getValue().mcaHeader() == null) {
-                            ins.setNull(5, Types.BLOB);
-                        } else {
-                            ins.setBytes(5, e.getValue().mcaHeader());
-                        }
-                        ins.addBatch();
-                    }
-                    ins.executeBatch();
-                }
-            }
+            updateScanCache(conn, branch, scanCache, nextScanCache, useScanCache);
 
             // Mark COMMITTED and advance branch head
             try (PreparedStatement ps = conn.prepareStatement("UPDATE snapshots SET status = 'COMMITTED' WHERE id = ?")) {
@@ -876,11 +847,38 @@ public final class ForkWorldRepository implements AutoCloseable {
         return blobStore.verifyHashes(hashes);
     }
 
-    /**
-     * Safely deletes a snapshot without breaking any child snapshots or branches.
-     * Direct children whose parent_id equals the deleted snapshot are promoted to
-     * self-contained checkpoints before the snapshot row is removed.
-     */
+    // A child delta overrides its parent, including deletions. When bypassing the
+    // parent, copy only missing keys. A checkpoint already has a complete state.
+    private static void inheritDeltas(Connection conn, long parent, long child, boolean checkpoint) throws SQLException {
+        for (String sql : List.of("""
+                INSERT INTO chunk_deltas(snapshot_id, region_path, slot_index, deleted, blob_hash, orig_codec, timestamp)
+                SELECT ?, region_path, slot_index, deleted, blob_hash, orig_codec, timestamp
+                FROM chunk_deltas WHERE snapshot_id = ?
+                ON CONFLICT(snapshot_id, region_path, slot_index) DO NOTHING
+                """, """
+                INSERT INTO file_deltas(snapshot_id, rel_path, deleted, blob_hash, file_size, mtime_millis)
+                SELECT ?, rel_path, deleted, blob_hash, file_size, mtime_millis
+                FROM file_deltas WHERE snapshot_id = ?
+                ON CONFLICT(snapshot_id, rel_path) DO NOTHING
+                """)) {
+            try (PreparedStatement copy = conn.prepareStatement(sql)) {
+                copy.setLong(1, child);
+                copy.setLong(2, parent);
+                copy.executeUpdate();
+            }
+        }
+        if (checkpoint) {
+            // Only a complete baseline can discard tombstones. Keep them in all other deltas.
+            for (String table : List.of("chunk_deltas", "file_deltas")) {
+                try (PreparedStatement clean = conn.prepareStatement(
+                        "DELETE FROM " + table + " WHERE snapshot_id = ? AND deleted = 1")) {
+                    clean.setLong(1, child);
+                    clean.executeUpdate();
+                }
+            }
+        }
+    }
+
     public synchronized void deleteSnapshot(String snapshotRef) throws IOException {
         SnapshotInfo target = resolveSnapshotInfo(snapshotRef);
         Connection conn = db.connection();
@@ -889,70 +887,33 @@ public final class ForkWorldRepository implements AutoCloseable {
             prevAutoCommit = conn.getAutoCommit();
             conn.setAutoCommit(false);
 
-            // Find direct children
-            List<Long> children = new ArrayList<>();
-            try (PreparedStatement ps = conn.prepareStatement("SELECT id FROM snapshots WHERE parent_id = ?")) {
+            List<Long> dependent = new ArrayList<>();
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT id FROM snapshots WHERE parent_id = ? AND is_checkpoint = 0")) {
                 ps.setLong(1, target.id());
                 try (ResultSet rs = ps.executeQuery()) {
-                    while (rs.next()) {
-                        children.add(rs.getLong(1));
-                    }
+                    while (rs.next()) dependent.add(rs.getLong(1));
                 }
             }
+            boolean baseline = target.isCheckpoint() || target.parentId() == null;
+            for (long child : dependent) inheritDeltas(conn, target.id(), child, baseline);
+            try (PreparedStatement upd = conn.prepareStatement("""
+                    UPDATE snapshots SET parent_id = ?, is_checkpoint = MAX(is_checkpoint, ?)
+                    WHERE parent_id = ?
+                    """)) {
+                upd.setObject(1, target.parentId());
+                upd.setInt(2, baseline ? 1 : 0);
+                upd.setLong(3, target.id());
+                upd.executeUpdate();
+            }
 
-            // Promote each child to a full checkpoint linked to target.parentId
-            for (Long childId : children) {
-                SnapshotState childState = resolveSnapshotState(childId);
-                try (PreparedStatement delC = conn.prepareStatement("DELETE FROM chunk_deltas WHERE snapshot_id = ?");
-                     PreparedStatement delF = conn.prepareStatement("DELETE FROM file_deltas WHERE snapshot_id = ?")) {
-                    delC.setLong(1, childId);
-                    delC.executeUpdate();
-                    delF.setLong(1, childId);
-                    delF.executeUpdate();
-                }
-                try (PreparedStatement insC = conn.prepareStatement("""
-                        INSERT INTO chunk_deltas(snapshot_id, region_path, slot_index, deleted, blob_hash, orig_codec, timestamp)
-                        VALUES (?, ?, ?, 0, ?, ?, ?)
-                        """)) {
-                    for (Map.Entry<String, Map<Integer, ChunkRef>> re : childState.chunks.entrySet()) {
-                        for (Map.Entry<Integer, ChunkRef> ce : re.getValue().entrySet()) {
-                            ChunkRef r = ce.getValue();
-                            insC.setLong(1, childId);
-                            insC.setString(2, re.getKey());
-                            insC.setInt(3, ce.getKey());
-                            insC.setBytes(4, r.hash().bytes());
-                            insC.setInt(5, r.origCodec());
-                            insC.setInt(6, r.timestamp());
-                            insC.addBatch();
-                        }
-                    }
-                    insC.executeBatch();
-                }
-                try (PreparedStatement insF = conn.prepareStatement("""
-                        INSERT INTO file_deltas(snapshot_id, rel_path, deleted, blob_hash, file_size, mtime_millis)
-                        VALUES (?, ?, 0, ?, ?, ?)
-                        """)) {
-                    for (Map.Entry<String, FileRef> fe : childState.files.entrySet()) {
-                        FileRef r = fe.getValue();
-                        insF.setLong(1, childId);
-                        insF.setString(2, fe.getKey());
-                        insF.setBytes(3, r.hash().bytes());
-                        insF.setLong(4, r.fileSize());
-                        insF.setLong(5, r.mtimeMillis());
-                        insF.addBatch();
-                    }
-                    insF.executeBatch();
-                }
-                try (PreparedStatement upd = conn.prepareStatement(
-                        "UPDATE snapshots SET parent_id = ?, is_checkpoint = 1 WHERE id = ?")) {
-                    if (target.parentId() == null) {
-                        upd.setNull(1, Types.INTEGER);
-                    } else {
-                        upd.setLong(1, target.parentId());
-                    }
-                    upd.setLong(2, childId);
-                    upd.executeUpdate();
-                }
+            // An ancestor deletion does not change the resolved head. Only invalidate
+            // branches actually moving back, including branches forked at this snapshot.
+            try (PreparedStatement clear = conn.prepareStatement("""
+                    DELETE FROM scan_cache WHERE branch IN (SELECT name FROM branches WHERE head_snapshot = ?)
+                    """)) {
+                clear.setLong(1, target.id());
+                clear.executeUpdate();
             }
 
             // Re-point any branch whose head was target
@@ -965,12 +926,6 @@ public final class ForkWorldRepository implements AutoCloseable {
                 }
                 updBranch.setLong(2, target.id());
                 updBranch.executeUpdate();
-            }
-
-            // Invalidate scan_cache for target's branch so next backup re-validates accurately
-            try (PreparedStatement delCache = conn.prepareStatement("DELETE FROM scan_cache WHERE branch = ?")) {
-                delCache.setString(1, target.branch());
-                delCache.executeUpdate();
             }
 
             // Delete target snapshot (cascades its deltas)
@@ -1823,6 +1778,50 @@ public final class ForkWorldRepository implements AutoCloseable {
         return dist;
     }
 
+    // The cache describes the branch head. Update it atomically with that head;
+    // avoid dirtying 8 KiB of header data for every unchanged region.
+    private static void updateScanCache(Connection conn, String branch, Map<String, CachedEntry> previous,
+                                        Map<String, CachedEntry> next, boolean incremental) throws SQLException {
+        if (!incremental) {
+            try (PreparedStatement clear = conn.prepareStatement("DELETE FROM scan_cache WHERE branch = ?")) {
+                clear.setString(1, branch);
+                clear.executeUpdate();
+            }
+        } else {
+            try (PreparedStatement remove = conn.prepareStatement(
+                    "DELETE FROM scan_cache WHERE branch = ? AND rel_path = ?")) {
+                for (String path : previous.keySet()) {
+                    if (next.containsKey(path)) continue;
+                    remove.setString(1, branch);
+                    remove.setString(2, path);
+                    remove.addBatch();
+                }
+                remove.executeBatch();
+            }
+        }
+        try (PreparedStatement upsert = conn.prepareStatement("""
+                INSERT INTO scan_cache(branch, rel_path, mtime_millis, file_size, mca_header)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(branch, rel_path) DO UPDATE SET
+                    mtime_millis=excluded.mtime_millis, file_size=excluded.file_size, mca_header=excluded.mca_header
+                """)) {
+            for (var entry : next.entrySet()) {
+                CachedEntry old = previous.get(entry.getKey());
+                CachedEntry value = entry.getValue();
+                if (old == value || (old != null && old.mtimeMillis() == value.mtimeMillis()
+                        && old.fileSize() == value.fileSize()
+                        && java.util.Arrays.equals(old.mcaHeader(), value.mcaHeader()))) continue;
+                upsert.setString(1, branch);
+                upsert.setString(2, entry.getKey());
+                upsert.setLong(3, value.mtimeMillis());
+                upsert.setLong(4, value.fileSize());
+                upsert.setBytes(5, value.mcaHeader());
+                upsert.addBatch();
+            }
+            upsert.executeBatch();
+        }
+    }
+
     private Map<String, CachedEntry> loadScanCache(String branch) throws SQLException {
         Map<String, CachedEntry> map = new HashMap<>();
         try (PreparedStatement ps = db.connection().prepareStatement(
@@ -1835,17 +1834,6 @@ public final class ForkWorldRepository implements AutoCloseable {
             }
         }
         return map;
-    }
-
-    private Set<ByteArrayKey> loadAllBlobHashes() throws SQLException {
-        Set<ByteArrayKey> hashes = new HashSet<>();
-        try (Statement st = db.connection().createStatement();
-             ResultSet rs = st.executeQuery("SELECT hash FROM blobs")) {
-            while (rs.next()) {
-                hashes.add(new ByteArrayKey(rs.getBytes(1)));
-            }
-        }
-        return hashes;
     }
 
     private Map<ByteArrayKey, Integer> loadAllBlobRawSizes() throws IOException {
