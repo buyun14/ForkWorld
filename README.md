@@ -8,6 +8,8 @@ ForkWorld 将 Minecraft 世界视为可版本化的空间数据库：基于 **SQ
 
 ## 核心特性
 
+- **0.5.0 · [玩家数据与模组环境](WORKSPACE.md)** 对比背包、末影箱与坐骑，导出单人原档，核对快照和运行环境的模组版本。
+
 - **0.4.1 · [增量备份与保留策略](CHANGELOG.md)** 清理历史快照时保留有效扫描缓存。自动回收默认复用 SQLite 空闲页，设置 `backup.compactAfterAutoPrune = true` 可恢复自动增量收缩。
 
 - **0.4.0 · [桌面工作区](WORKSPACE.md)** 支持跨页任务跟踪、时间线预览、双版本地图、独立选择恢复来源和部分恢复。
@@ -90,15 +92,15 @@ ForkWorld 将 Minecraft 世界视为可版本化的空间数据库：基于 **SQ
 
 ```bash
 # 离线备份
-java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.4.1-all.jar \
+java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.5.0-all.jar \
   backup --world /path/to/world --repo /path/to/repository.db --branch main --message "cold-backup"
 
 # 离线恢复
-java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.4.1-all.jar \
+java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.5.0-all.jar \
   restore --repo /path/to/repository.db 1 --out /path/to/restored-world
 
 # 离线打开 Web 可视化地图
-java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.4.1-all.jar \
+java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.5.0-all.jar \
   web --repo /path/to/repository.db --host 127.0.0.1 --port 8765
 ```
 

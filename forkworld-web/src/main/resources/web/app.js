@@ -71,6 +71,8 @@
   }
 
   const icons = {
+    person: 'M8 7a4 4 0 1 0 8 0 4 4 0 1 0-8 0 M4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2',
+    cube: 'M12 2 3 7v10l9 5 9-5V7L12 2 M3 7l9 5 9-5 M12 12v10',
     grid: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
     stack: 'M2 7l10-5 10 5-10 5z M2 12l10 5 10-5 M2 17l10 5 10-5',
     map: 'M2 5l7-3 6 3 7-3v17l-7 3-6-3-7 3z M9 2v17 M15 5v17',
@@ -101,8 +103,220 @@
     polling,
     pollTimer,
     refreshEpoch = 0;
+  // Serialize reads and drop superseded work before it reaches SQLite.
+  let inspectionEpoch = 0, pendingRead = Promise.resolve();
+  // Only keep two results per view in this tab. Never cache downloadable player files.
+  const inspectionCache = new Map();
+  async function readInspection(kind, path) {
+    let cache = inspectionCache.get(kind);
+    if (!cache) inspectionCache.set(kind, cache = new Map());
+    const hit = cache.get(path);
+    if (hit && performance.now() < hit.expires) return hit.value;
+    const value = await api(path);
+    cache.delete(path);
+    if (cache.size >= 2) cache.delete(cache.keys().next().value);
+    cache.set(path, {value, expires: performance.now() + (kind === 'players' ? 10000 : 60000)});
+    return value;
+  }
+
+  function inspect(target, run) {
+    const epoch = ++inspectionEpoch;
+    const current = () => epoch === inspectionEpoch;
+    target.textContent = '正在读取…';
+    pendingRead = pendingRead.then(async () => {
+      if (!current()) return;
+      try { await run(current); }
+      catch (e) { if (current()) target.textContent = '读取失败 · ' + e.message; }
+    });
+  }
+
+  function setupInspection() {
+    inspectionEpoch++;
+    if (!['players', 'environment'].includes(page)) return;
+    const mods = page === 'environment';
+    const ref = $(page + 'Ref'), base = $(page + 'Base');
+    const oldRef = ref.value, oldBase = base.value;
+    const options = state.snapshots.map(s =>
+      `<option value="${s.id}">#${s.id} · ${esc(s.branch)} · ${fmtTime(s.createdAtMillis)}</option>`).join('');
+    ref.innerHTML = (mods && state.online ? '<option value="live">当前运行环境</option>' : '') + options;
+    base.innerHTML = '<option value="">不对比</option>' + options;
+    if (oldRef && [...ref.options].some(o => o.value === oldRef)) ref.value = oldRef;
+    if (oldRef && [...base.options].some(o => o.value === oldBase)) base.value = oldBase;
+    else if (ref.value === 'live' && state.snapshots.length) base.selectedIndex = 1;
+    ref.onchange = base.onchange = () => {
+      if (base.value === ref.value) base.value = '';
+      if (mods) loadEnvironment(ref.value, base.value);
+      else loadPlayers(ref.value, base.value);
+    };
+    ref.onchange();
+  }
+
+  function download(blob, name) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  }
+
+  function table(head, rows) {
+    return '<table class="inspectTable"><thead><tr>' + head.map(h => '<th>' + esc(h) + '</th>').join('') +
+      '</tr></thead><tbody>' + rows.map(([changed, ...cells]) =>
+        '<tr' + (changed ? ' class="delta"' : '') + '>' +
+        cells.map(v => '<td>' + esc(v ?? '—') + '</td>').join('') + '</tr>').join('') + '</tbody></table>';
+  }
+
+  function loadEnvironment(ref, base) {
+    const summary = $('envSummary'), filter = $('modFilter'), search = $('modSearch');
+    $('modList').replaceChildren();
+    $('saveManifest').disabled = filter.disabled = true;
+    search.oninput = filter.onchange = null;
+    filter.value = '';
+    if (!ref) { summary.textContent = '还没有可查看的环境。'; return; }
+    inspect(summary, async current => {
+      const to = await readInspection('environment', '/api/environment?ref=' + ref);
+      if (!current()) return;
+      const from = base && await readInspection('environment', '/api/environment?ref=' + base);
+      if (!current()) return;
+      const known = m => m && Object.keys(m.mods).length > 0;
+      const compare = known(to) && known(from);
+      const label = m => 'MC ' + m.minecraftVersion + ' · ' + m.loaderName + ' ' + m.loaderVersion;
+      const before = new Map(Object.entries(compare ? from.mods : {}));
+      const after = new Map(Object.entries(to.mods));
+      const rows = [...new Set([...after.keys(), ...before.keys()])].sort().map(id => {
+        const a = before.get(id), b = after.get(id);
+        const status = !compare ? '清单' : !before.has(id) ? '新增' : !after.has(id) ? '移除' :
+          a === b ? '相同' : '版本变化';
+        return [!!compare && status !== '相同', status, id, a, b];
+      });
+      const totals = ['新增','移除','版本变化'].map(s => s + ' ' + rows.filter(r => r[1] === s).length);
+      summary.innerHTML = '<b>' + esc((from ? label(from) + ' → ' : '') + label(to)) + '</b><br>' +
+        (!known(to) ? '目标未记录模组，无法确认安装情况。' : '目标共 ' + after.size + ' 个模组' +
+          (compare ? '　' + totals.join(' · ') : base ? '　基准未采集模组，已停用对比。' : ''));
+      filter.disabled = !compare;
+      $('saveManifest').disabled = false;
+      $('saveManifest').onclick = () => download(new Blob([JSON.stringify(to, null, 2)],
+        {type:'application/json'}), 'forkworld-environment-' + ref + '.json');
+      function render() {
+        const q = search.value.trim().toLowerCase(), f = filter.value;
+        const matches = rows.filter(r => (!f || (f === '仅变化' ? r[0] : r[1] === f)) &&
+          r.slice(2).join(' ').toLowerCase().includes(q));
+        $('modList').innerHTML = matches.length ? table(compare ? ['状态','模组 ID','基准','目标'] :
+          ['状态','模组 ID','目标'], compare ? matches : matches.map(([c,s,id,,v]) => [c,s,id,v])) :
+          rows.length ? '没有匹配项' : '';
+      }
+      search.oninput = filter.onchange = render;
+      render();
+    });
+  }
+
+  function loadPlayers(ref, base) {
+    const list = $('playerList'), count = $('playerCount'), search = $('playerSearch');
+    list.onclick = null;
+    list.replaceChildren();
+    search.oninput = null;
+    $('profile').textContent = '选择玩家查看快照中的位置、背包与末影箱。在线名仅用于识别，数据以快照为准。';
+    if (!ref) { count.textContent = '尚无快照'; return; }
+    inspect(count, async current => {
+      const to = await readInspection('players', '/api/players?ref=' + ref);
+      if (!current()) return;
+      const from = base ? await readInspection('players', '/api/players?ref=' + base) : {players: []};
+      if (!current()) return;
+      const index = data => new Map(data.players.map(p => [p.uuid, p]));
+      const a = index(from), b = index(to);
+      const ids = [...new Set([...b.keys(), ...a.keys()])];
+      let selected = '', limit = 100;
+      function render() {
+        const q = search.value.trim().toLowerCase();
+        const matches = ids.filter(id => (id + ' ' + (to.online[id] || '')).toLowerCase().includes(q));
+        count.textContent = '目标 ' + b.size + ' 人 · 匹配 ' + matches.length + (base ? '（含基准）' : '');
+        list.innerHTML = matches.slice(0, limit).map(id => {
+          const p = b.get(id), old = a.get(id);
+          const status = !base ? '' : !p ? '仅基准' : !old ? '新增' : p.hash === old.hash ? '相同' : '文件变化';
+          return `<button data-uuid="${id}" aria-pressed="${selected === id}">
+            <b>${esc(to.online[id] ? to.online[id] + ' · 在线' : id.slice(0,8))}</b>　${status}
+            <small>${id}</small><small>${fmtTime((p || old).modified)} · ${humanBytes((p || old).size)}</small></button>`;
+        }).join('') + (matches.length > limit ? '<button>显示更多</button>' : '');
+      }
+      list.onclick = e => {
+        const button = e.target.closest('button');
+        if (!button) return;
+        const id = button.dataset.uuid;
+        if (!id) limit += 100;
+        else {
+          selected = id;
+          profile(id, ref, b.get(id), base, a.get(id));
+        }
+        render();
+      };
+      search.oninput = () => { limit = 100; render(); };
+      render();
+    });
+  }
+  function profile(id, ref, file, base, old) {
+    const pane = $('profile');
+    const url = r => '?ref=' + r + '&uuid=' + id;
+    inspect(pane, async current => {
+      async function read(r) {
+        try { return await readInspection('profile', '/api/players' + url(r)); }
+        catch (e) { return {error: e.message}; }
+      }
+      const to = file && await read(ref);
+      if (!current()) return;
+      const from = old && (old.hash === file?.hash ? to : await read(base));
+      if (!current()) return;
+      const both = !!base;
+      const heading = label => [label, ...(both ? ['基准 #' + base] : []), '目标 #' + ref];
+      const row = (name, a, b, changed = a !== b) => [both && changed, name, ...(both ? [a] : []), b];
+      const position = p => Array.isArray(p) ? p.map(n => Math.floor(n)).join(' / ') : undefined;
+      const vehicle = p => p?.RootVehicle?.Entity;
+      const fields = [
+        ['维度', p => p?.Dimension], ['位置', p => position(p?.Pos)], ['生命', p => p?.Health],
+        ['等级', p => p?.XpLevel], ['乘坐实体', p => vehicle(p)?.id],
+        ['实体位置', p => position(vehicle(p)?.Pos)],
+      ];
+      function inventory(key) {
+        function slots(p) {
+          return new Map((Array.isArray(p?.[key]) ? p[key] : []).map(i => [i.Slot, i]));
+        }
+        const a = slots(from), b = slots(to);
+        const label = i => i && (i.id || '?') + ' × ' + (i.count ?? i.Count ?? 1);
+        const rows = [...new Set([...a.keys(), ...b.keys()])].sort((x,y) => x-y).map(slot => {
+          const x = a.get(slot), y = b.get(slot), changed = x?.hash !== y?.hash;
+          return row(changed && both && label(x) === label(y) ? slot + ' · 数据变化' : slot,
+            label(x), label(y), changed);
+        });
+        return rows.length ? table(heading('槽位'), rows) : '无物品记录';
+      }
+      pane.innerHTML = '<b>' + esc(id) + '</b><p class="muted">' + esc((file || old).path) +
+        ' · 原档包含私人数据，请妥善保管。恢复前请停服并备份。</p><div class="profileActions"></div>';
+      for (const r of [file && ref, old && base].filter(Boolean)) {
+        const button = document.createElement('button');
+        button.textContent = '导出 #' + r + ' 原档';
+        button.onclick = async () => {
+          button.disabled = true;
+          try {
+            const res = await fetch('/api/players/export' + url(r), {headers});
+            if (!res.ok) throw Error((await res.json()).error);
+            download(await res.blob(), id + '.dat');
+          } catch (e) { toast(e.message); }
+          finally { button.disabled = false; }
+        };
+        pane.querySelector('.profileActions').append(button);
+      }
+      if (from?.error || to?.error) {
+        pane.append('无法预览 · ' + (from?.error || to.error));
+        return;
+      }
+      pane.insertAdjacentHTML('beforeend', table(heading('玩家'), fields.map(([name, get]) =>
+        row(name, get(from), get(to)))) + '<h2>背包</h2>' + inventory('Inventory') +
+        '<h2>末影箱</h2>' + inventory('EnderItems'));
+    });
+  }
+
   function navigate(next) {
     page = next;
+    setupInspection();
     for (const el of document.querySelectorAll('main section')) el.hidden = el.id !== next;
     for (const el of document.querySelectorAll('nav button')) {
       el.classList.toggle('active', el.dataset.page === next);
@@ -299,7 +513,9 @@
       $('atlasAuto').textContent = st.live?.atlasAutoExport
         ? '定时副本已开启 · 备份后检查'
         : '定时副本关闭 · 可手动导出';
+      inspectionCache.clear();
       state.snapshots = snaps;
+      setupInspection();
       if (state.activeBranchFilter) loadBranch(state.activeBranchFilter);
       state.branches = st.branches || [];
       state.tags = st.tags || [];

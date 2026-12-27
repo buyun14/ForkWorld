@@ -19,10 +19,12 @@
       <button data-page="home" class="active" data-icon="grid">概览</button>
       <button data-page="snaps" data-icon="stack">快照</button>
       <button data-page="map" data-icon="map">地图与区块</button>
+      <button data-page="players" data-icon="person">玩家数据</button>
+      <button data-page="environment" data-icon="cube">模组环境</button>
       <button data-page="tasks" data-icon="list">任务中心 <b id="running"></b></button>
       <footer>
         <div id="modeBadge">连接中…</div>
-        ForkWorld　0.4.0
+        ForkWorld　0.5.0
       </footer>
     </nav>
     <main>
@@ -59,6 +61,39 @@
         <div class="row" id="branchList"></div>
         <div class="row" id="tagList"></div>
         <article><div id="snapshotList"></div></article>
+      </section>
+      <section id="players" hidden>
+        <h1>玩家数据</h1>
+        <div class="inspectBar">
+          <label>快照 <select id="playersRef"></select></label>
+          <label>对比基准 <select id="playersBase"></select></label>
+        </div>
+        <div class="roster">
+          <article>
+            <input type="search" id="playerSearch" aria-label="搜索玩家" placeholder="搜索 UUID 或当前在线名" />
+            <p id="playerCount" class="muted"></p>
+            <div id="playerList"></div>
+          </article>
+          <article id="profile" aria-live="polite"></article>
+        </div>
+      </section>
+      <section id="environment" hidden>
+        <h1>模组环境 <button id="saveManifest" disabled>导出目标清单 JSON</button></h1>
+        <div class="inspectBar">
+          <label>目标环境 <select id="environmentRef"></select></label>
+          <label>对比基准 <select id="environmentBase"></select></label>
+        </div>
+        <article>
+          <div id="envSummary" aria-live="polite"></div>
+          <div class="inspectBar">
+            <input type="search" id="modSearch" aria-label="搜索模组" placeholder="搜索模组 ID 或版本" />
+            <select id="modFilter" aria-label="筛选变化">
+              <option value="">全部模组</option><option>仅变化</option><option>新增</option>
+              <option>移除</option><option>版本变化</option><option>相同</option>
+            </select>
+          </div>
+          <div id="modList"></div>
+        </article>
       </section>
       <section id="tasks" hidden>
         <h1>任务中心</h1>

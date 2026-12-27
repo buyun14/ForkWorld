@@ -555,3 +555,26 @@ dialog .row {
     width: 262px;
   }
 }
+
+.inspectBar, .profileActions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 0 0 18px;
+}
+.inspectBar select { max-width: 300px; margin-left: 6px; }
+.roster { display: grid; grid-template-columns: 310px minmax(0, 1fr); gap: 18px; align-items: start; }
+.roster article { overflow-wrap: anywhere; }
+#playerList { max-height: 60vh; overflow: auto; }
+#playerSearch, #playerList button { width: 100%; }
+#playerList button { display: block; text-align: left; border: 0; padding: 12px 8px; white-space: normal; }
+#playerList button[aria-pressed=true] { background: var(--tint); color: var(--accent); }
+#playerList small { display: block; font-size: 12px; color: var(--muted); }
+#profile h2 { margin: 18px 0 8px; }
+#envSummary { margin-bottom: 20px; }
+.inspectTable { width: 100%; border-collapse: collapse; table-layout: fixed; overflow-wrap: anywhere; }
+.inspectTable th, .inspectTable td { padding: 9px; text-align: left; border-bottom: 1px solid var(--line); }
+.inspectTable th { color: var(--muted); font-weight: 500; }
+.inspectTable .delta { color: var(--accent); background: var(--tint); }
+.inspectTable th:first-child { width: 19%; }
