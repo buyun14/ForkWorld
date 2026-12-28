@@ -16,6 +16,9 @@ import com.forkworld.core.model.VerifyReport;
 import com.forkworld.core.scanner.DirtyHint;
 import com.forkworld.core.scanner.WorldLayoutScanner;
 import com.forkworld.neoforge.config.ForkWorldConfig;
+import com.forkworld.neoforge.config.BackupSettings;
+import com.forkworld.core.model.BackupPolicy;
+import com.forkworld.core.engine.ExitBackup;
 import com.forkworld.neoforge.hot.HotChunkService;
 import com.forkworld.web.ForkWorldWebServer;
 import com.forkworld.web.WebServerBridge;
@@ -71,6 +74,9 @@ public final class OnlineBackupCoordinator {
     private ForkWorldWebServer webServer;
     private PlayerRecovery playerRecovery;
     private long tickCounter = 0;
+    private ExitBackup exits = new ExitBackup();
+    private volatile boolean empty, stopping, maintenanceDue, gcDue;
+    private volatile String maintenanceState = "暂无待处理任务";
 
     public synchronized void start(MinecraftServer server) {
         this.server = server;
@@ -85,6 +91,10 @@ public final class OnlineBackupCoordinator {
 
         this.activeBranch.set(ForkWorldConfig.DEFAULT_BRANCH.get());
         this.tickCounter = 0;
+        exits = new ExitBackup();
+        empty = false;
+        stopping = maintenanceDue = gcDue = false;
+        maintenanceState = "暂无待处理任务";
         DirtyRegionTracker.getInstance().setEnabled(ForkWorldConfig.USE_MIXIN_DIRTY_TRACKING.get());
 
         this.worker = Executors.newSingleThreadExecutor(r -> {
@@ -128,6 +138,13 @@ public final class OnlineBackupCoordinator {
         String tok = resolveWebToken();
         var environment = ModEnvironmentCollector.collect();
         WebServerBridge bridge = new WebServerBridge() {
+            @Override public BackupPolicy backupPolicy() { return BackupSettings.current(); }
+            @Override public BackupPolicy updateBackupPolicy(BackupPolicy expected, BackupPolicy next) {
+                if (stopping) throw new IllegalStateException("服务器正在停止");
+                return BackupSettings.change(expected, next);
+            }
+            @Override public String maintenanceState() { return maintenanceState; }
+            @Override public int branchCap() { return ForkWorldConfig.MAX_SNAPSHOTS_PER_BRANCH.get(); }
             @Override public EnvironmentManifest currentEnvironment() { return environment; }
             @Override public Map<String,String> onlinePlayers() { return playerNames; }
 
@@ -251,6 +268,7 @@ public final class OnlineBackupCoordinator {
     }
 
     public synchronized void stop() {
+        stopping = true;
         stopWebServer();
         if (server != null && hotChunkService != null) {
             hotChunkService.flushPendingOpsOnShutdown(server);
@@ -303,6 +321,8 @@ public final class OnlineBackupCoordinator {
                 finally { flushing.set(false); }
             });
         }
+        empty = srv.getPlayerCount() == 0;
+        if (exits.pending() && handleExit(srv)) return;
         if (!ForkWorldConfig.AUTO_BACKUP_ENABLED.get() || repository == null || busy.get()) {
             return;
         }
@@ -322,25 +342,83 @@ public final class OnlineBackupCoordinator {
                 msg -> LOGGER.info("{}", msg.getString()));
     }
 
-    /**
-     * Triggers one final incremental backup after the last player disconnects so trailing
-     * progress isn't left unsnapshotted during idle hours.
-     */
-    public void onPlayerLoggedOut(MinecraftServer srv) {
-        if (!ForkWorldConfig.BACKUP_ON_LAST_PLAYER_LEAVE.get() || !isReady() || busy.get()) {
+    public void onPlayerLoggedIn() {
+        empty = false;
+    }
+
+    public void onPlayerLoggedOut(java.util.UUID id) {
+        if (isReady() && !stopping) exits.left(id);
+    }
+
+    private boolean handleExit(MinecraftServer srv) {
+        if (stopping || srv != server || !isReady()) return false;
+        empty = srv.getPlayerCount() == 0;
+        if (!exits.ready(empty, busy.get())) return false;
+        if (ForkWorldConfig.BACKUP_ON_LAST_PLAYER_LEAVE.get()) {
+            try {
+                startBackup(srv, "last-player-leave", "auto-on-empty", false,
+                        msg -> LOGGER.info("{}", msg.getString()), ignored -> {});
+            } catch (RuntimeException failure) {
+                if (busy.get()) return false;
+                exits.consumed();
+                LOGGER.error("Could not schedule exit backup", failure);
+                return false;
+            }
+            tickCounter = 0;
+        } else if (maintenanceDue) {
+            if (!busy.compareAndSet(false, true)) return false;
+            worker.submit(() -> {
+                try { maintain(activeBranch.get()); }
+                finally { releaseWorker(srv); }
+            });
+        }
+        exits.consumed();
+        return true;
+    }
+
+    private void releaseWorker(MinecraftServer srv) {
+        busy.set(false);
+        // A long backup can outlive the final unpaused tick. Enqueue a server task as well.
+        if (!stopping && exits.pending()) srv.execute(() -> {
+            if (exits.pending()) handleExit(srv);
+        });
+    }
+
+    private void maintain(String branch) {
+        maintenanceDue = true;
+        var policy = BackupSettings.current();
+        var allowed = (java.util.function.BooleanSupplier) () ->
+                !stopping && !Thread.currentThread().isInterrupted()
+                        && (!policy.idleMaintenance() || empty)
+                        && !(exits.pending() && policy.lastLeave());
+        if (!allowed.getAsBoolean()) {
+            maintenanceState = "等待空服";
             return;
         }
-        // Defer to next tick so PlayerList count reflects the completed disconnect
-        srv.execute(() -> {
-            if (!isReady() || busy.get()) {
-                return;
+        long start = System.nanoTime();
+        maintenanceState = "正在裁剪";
+        try {
+            int count = repository.pruneBatch(branch, policy.retention(),
+                    ForkWorldConfig.MAX_SNAPSHOTS_PER_BRANCH.get(), policy.batchLimit(), allowed);
+            gcDue |= count > 0;
+            long pruneMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            boolean reachedLimit = count == policy.batchLimit();
+            if (gcDue && allowed.getAsBoolean()) {
+                maintenanceState = "正在回收";
+                var gc = repository.gcAfterPrune(ForkWorldConfig.COMPACT_AFTER_AUTO_PRUNE.get());
+                gcDue = false;
+                LOGGER.info("Automatic GC reclaimed {} logical bytes", gc.reclaimedStoredBytes());
             }
-            if (srv.getPlayerCount() == 0 && DirtyRegionTracker.getInstance().hasBaseline()
-                    && DirtyRegionTracker.getInstance().pendingDirtyChunks() > 0) {
-                triggerBackup(srv, "last-player-leave", "auto-on-empty", false,
-                        msg -> LOGGER.info("{}", msg.getString()));
-            }
-        });
+            maintenanceDue = reachedLimit || gcDue || !allowed.getAsBoolean();
+            maintenanceState = "裁剪 " + count + " 份 · " + pruneMs + " ms" +
+                    (maintenanceDue ? " · 等待下一次维护" : " · 完成");
+            LOGGER.info("Automatic maintenance: {}, total={} ms", maintenanceState,
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+        } catch (Exception e) {
+            gcDue = true;
+            maintenanceState = "维护失败，快照已独立提交";
+            LOGGER.warn("Automatic maintenance failed", e);
+        }
     }
 
     public boolean isBusy() {
@@ -410,7 +488,7 @@ public final class OnlineBackupCoordinator {
             // while playerdata, level.dat, and SavedData are still saved synchronously.
             CompletableFuture<BarrierSnapshot> barrierFuture = new CompletableFuture<>();
             srv.execute(() -> {
-                long barrierStart = System.currentTimeMillis();
+                long barrierStart = System.nanoTime();
                 boolean prevAutoSave = srv.isAutoSave();
                 Map<ServerLevel, Boolean> prevNoSave = new HashMap<>();
                 List<ServerLevel> levels = new java.util.ArrayList<>();
@@ -422,10 +500,21 @@ public final class OnlineBackupCoordinator {
                         levels.add(lvl);
                     }
                     srv.saveEverything(true, false, true);
-
-                    Map<String, byte[]> preCaptured = preCaptureCriticalFiles(worldDir);
-                    long barrierMs = System.currentTimeMillis() - barrierStart;
-                    barrierFuture.complete(new BarrierSnapshot(levels, preCaptured, barrierMs));
+                    long saved = System.nanoTime();
+                    var departures = exits.takeDepartures();
+                    boolean lean = ("scheduled".equals(reason) || "last-player-leave".equals(reason))
+                            && ForkWorldConfig.LEAN_CAPTURE.get();
+                    Map<String, byte[]> captured;
+                    if (lean) {
+                        var players = new java.util.HashSet<>(departures);
+                        for (var player : srv.getPlayerList().getPlayers()) players.add(player.getUUID());
+                        captured = preCapturePlayers(worldDir, players);
+                    } else captured = preCaptureCriticalFiles(worldDir);
+                    long end = System.nanoTime();
+                    barrierFuture.complete(new BarrierSnapshot(levels, captured,
+                            TimeUnit.NANOSECONDS.toMillis(end - barrierStart),
+                            TimeUnit.NANOSECONDS.toMillis(saved - barrierStart),
+                            TimeUnit.NANOSECONDS.toMillis(end - saved)));
                 } catch (Throwable t) {
                     barrierFuture.completeExceptionally(t);
                 } finally {
@@ -448,6 +537,7 @@ public final class OnlineBackupCoordinator {
                     DirtyRegionTracker.DrainedEpoch drained = null;
                     phase.accept("flushing");
                     try {
+                        long flushStart = System.nanoTime();
                         // Wait for all C2ME/IOWorker queued writes to hit disk OFF the main thread
                         for (ServerLevel lvl : barrier.levels) {
                             lvl.getChunkSource().chunkMap.synchronize(false).join();
@@ -459,53 +549,40 @@ public final class OnlineBackupCoordinator {
                                 drained.relativeSlots(),
                                 barrier.preCaptured
                         );
+                        long flushMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - flushStart);
                         phase.accept("snapshot");
                         BackupResult res = repository.backup(worldDir, options, hint, env);
                         DirtyRegionTracker.getInstance().setHasBaseline(true);
-                        String summary = res.formatSummary() + " | barrier=" + barrier.barrierMillis + "ms";
+                        String summary = res.formatSummary() + " | barrier=" + barrier.barrierMillis + "ms"
+                                + " save=" + barrier.saveMs + "ms capture=" + barrier.captureMs
+                                + "ms (" + barrier.preCaptured.size() + " files) flush=" + flushMs + "ms";
                         lastSummary.set(summary);
                         lastBackupMillis.set(System.currentTimeMillis());
                         LOGGER.info("{}", summary);
                         notifyOnMain(srv, feedback, Component.literal("[ForkWorld] " + summary));
 
-                        if ("scheduled".equals(reason)) {
-                            if (ForkWorldConfig.ATLAS_AUTO_EXPORT.get()) {
+                        var panel = webServer;
+                        if (panel != null) panel.clearTileCache();
+                        completion.complete(res.snapshotId());
+                        // A committed backup must never be reported as failed or requeue its dirty
+                        // epoch just because post-commit maintenance failed.
+                        try {
+                            if ("scheduled".equals(reason) && ForkWorldConfig.ATLAS_AUTO_EXPORT.get()) {
                                 try { repository.policies().runDue(System.currentTimeMillis(), res.snapshotId(), exportDir); }
                                 catch (Exception e) { LOGGER.warn("Atlas export failed",e); }
                             }
-                            long pruneStart = System.nanoTime();
-                            int pruned = 0;
-                            int maxKeep = ForkWorldConfig.MAX_SNAPSHOTS_PER_BRANCH.get();
-                            if (maxKeep > 0) {
-                                pruned += repository.pruneBranch(branch, maxKeep);
-                            }
-                            RetentionPolicy policy = new RetentionPolicy(
-                                    ForkWorldConfig.RETAIN_KEEP_LATEST.get(),
-                                    ForkWorldConfig.RETAIN_KEEP_HOURLY.get(),
-                                    ForkWorldConfig.RETAIN_KEEP_DAILY.get(),
-                                    ForkWorldConfig.RETAIN_KEEP_WEEKLY.get()
-                            );
-                            pruned += repository.pruneWithPolicy(branch, policy);
-                            if (pruned > 0) {
-                                long gcStart = System.nanoTime();
-                                boolean compact = ForkWorldConfig.COMPACT_AFTER_AUTO_PRUNE.get();
-                                GcStats gc = repository.gcAfterPrune(compact);
-                                LOGGER.info("[ForkWorld] Snapshot #{}: auto-pruned {} in {} ms, GC freed {} logical bytes in {} ms (compact={})",
-                                        res.snapshotId(), pruned, TimeUnit.NANOSECONDS.toMillis(gcStart - pruneStart),
-                                        gc.reclaimedStoredBytes(), TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - gcStart), compact);
-                            }
+                            if ("scheduled".equals(reason) || "last-player-leave".equals(reason))
+                                maintain(branch);
+                        } catch (Exception e) {
+                            LOGGER.warn("Post-commit maintenance skipped", e);
                         }
-                        if (webServer != null) {
-                            webServer.clearTileCache();
-                        }
-                        completion.complete(res.snapshotId());
                     } catch (Throwable t) {
                         completion.completeExceptionally(t);
                         DirtyRegionTracker.getInstance().requeueOnFailure(drained);
                         LOGGER.error("[ForkWorld] Backup failed", t);
                         notifyOnMain(srv, feedback, Component.literal("[ForkWorld] Backup failed: " + t.getMessage()));
                     } finally {
-                        busy.set(false);
+                        releaseWorker(srv);
                     }
                 });
             }).exceptionally(error -> {
@@ -558,7 +635,7 @@ public final class OnlineBackupCoordinator {
                 LOGGER.error("[ForkWorld] Task failed", t);
                 notifyOnMain(srv, feedback, Component.literal("[ForkWorld] Error: " + t.getMessage()));
             } finally {
-                busy.set(false);
+                releaseWorker(srv);
             }
         });
     }
@@ -640,7 +717,7 @@ public final class OnlineBackupCoordinator {
     }
 
     private record BarrierSnapshot(List<ServerLevel> levels, Map<String, byte[]> preCaptured,
-                                   long barrierMillis) {
+                                   long barrierMillis, long saveMs, long captureMs) {
     }
 
     @FunctionalInterface
@@ -654,6 +731,20 @@ public final class OnlineBackupCoordinator {
         } else {
             feedback.accept(msg);
         }
+    }
+
+    // Keep the tick path proportional to actual players, never historical world file count.
+    private static Map<String,byte[]> preCapturePlayers(Path root, java.util.Set<java.util.UUID> players) {
+        Map<String,byte[]> files = new HashMap<>();
+        long[] total = {0};
+        readBounded(root, root.resolve("level.dat"), files, total);
+        for (var id : players) {
+            if (total[0] >= MAX_PRECAPTURE_BYTES) break;
+            Path file = root.resolve("players/data/" + id + ".dat");
+            if (Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                readBounded(root, file, files, total);
+        }
+        return files;
     }
 
     /**
@@ -697,7 +788,11 @@ public final class OnlineBackupCoordinator {
             if (total[0] + sz > MAX_PRECAPTURE_BYTES) {
                 return;
             }
-            byte[] data = Files.readAllBytes(file);
+            byte[] data;
+            try (var in = Files.newInputStream(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                data = in.readNBytes((int) sz + 1);
+            }
+            if (data.length != sz) return;
             out.put(WorldLayoutScanner.toUnixRelative(root, file), data);
             total[0] += data.length;
         } catch (IOException e) {

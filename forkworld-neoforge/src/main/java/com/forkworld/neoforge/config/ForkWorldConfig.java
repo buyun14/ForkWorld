@@ -11,6 +11,9 @@ public final class ForkWorldConfig {
     public static final ModConfigSpec.ConfigValue<String> REPO_PATH;
     public static final ModConfigSpec.ConfigValue<String> DEFAULT_BRANCH;
     public static final ModConfigSpec.ConfigValue<String> EXPORT_DIRECTORY;
+    public static final ModConfigSpec.BooleanValue IDLE_MAINTENANCE;
+    public static final ModConfigSpec.IntValue PRUNE_BATCH_LIMIT;
+    public static final ModConfigSpec.BooleanValue LEAN_CAPTURE;
     public static final ModConfigSpec.BooleanValue AUTO_BACKUP_ENABLED;
     public static final ModConfigSpec.IntValue AUTO_BACKUP_INTERVAL_MINUTES;
     public static final ModConfigSpec.BooleanValue ONLY_WHEN_PLAYERS_ONLINE;
@@ -62,6 +65,14 @@ public final class ForkWorldConfig {
         b.pop();
 
         b.push("backup");
+        IDLE_MAINTENANCE = b.comment("Start automatic trimming and GC only when no players are online.",
+                "If nobody leaves and the server stays populated, history may exceed the retention goals.")
+                .define("idleMaintenance", true);
+        PRUNE_BATCH_LIMIT = b.comment("Maximum snapshots removed in a single automatic maintenance pass.")
+                .defineInRange("pruneBatchLimit", 8, 1, 64);
+        LEAN_CAPTURE = b.comment("Automatic backups only pin level.dat and active player files during the save barrier.",
+                "Other metadata is captured by the worker and may reflect later ticks. Disable for legacy capture.")
+                .define("leanCapture", true);
         AUTO_BACKUP_ENABLED = b
                 .comment("Enable automatic scheduled online backups.")
                 .define("autoBackupEnabled", true);
@@ -72,7 +83,7 @@ public final class ForkWorldConfig {
                 .comment("Skip automatic backups when no players are online (unless the branch has no baseline yet).")
                 .define("onlyWhenPlayersOnline", true);
         BACKUP_ON_LAST_PLAYER_LEAVE = b
-                .comment("Automatically trigger one incremental backup when the last online player disconnects and dirty chunks remain.")
+                .comment("Automatically trigger one incremental backup when the last online player disconnects, even if only player data changed.")
                 .define("backupOnLastPlayerLeave", true);
         MAX_SNAPSHOTS_PER_BRANCH = b
                 .comment("Legacy simple cap; 0 disables it in favor of GFS [retention] policy.")

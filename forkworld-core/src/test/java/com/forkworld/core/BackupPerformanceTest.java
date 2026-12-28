@@ -14,6 +14,22 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.*;
 
 class BackupPerformanceTest {
+    @Test void logoutSurvivesBusyWorkerAndCoalesces() {
+        var gate = new ExitBackup();
+        UUID alice = UUID.randomUUID(), bob = UUID.randomUUID();
+        gate.left(alice);
+        assertFalse(gate.ready(false,false));
+        gate.left(bob);
+        gate.left(bob);
+        assertFalse(gate.ready(true,true));
+        assertTrue(gate.pending());
+        assertTrue(gate.ready(true,false));
+        gate.consumed();
+        assertFalse(gate.ready(true,false));
+        assertEquals(Set.of(alice,bob), gate.takeDepartures());
+        assertTrue(gate.takeDepartures().isEmpty());
+    }
+
     private static AnvilRegionReader.ChunkEntry chunk(int slot, int size, int stamp) {
         byte[] bytes = new byte[size];
         new Random(size).nextBytes(bytes);
@@ -75,6 +91,29 @@ class BackupPerformanceTest {
             assertTrue(repo.readTileChunkNbts("2","test:moon",0,0).isEmpty());
             assertEquals(1,repo.readTileChunkNbts("2","test:moon",1,0).size());
             assertEquals(ChunkDiffEntry.DiffStatus.DELETED,repo.tileChanges("1","2","test:moon",0,0).get(0L));
+        }
+    }
+
+    @Test void pruneYieldsAndProtectsOtherBranchHeadsAndTags(@TempDir Path tmp) throws Exception {
+        Path world = Files.createDirectory(tmp.resolve("world"));
+        try (var repo = ForkWorldRepository.open(tmp.resolve("repo.db"))) {
+            for (int i=1; i<=7; i++) {
+                Files.writeString(world.resolve("level.dat"), "x".repeat(i));
+                repo.backup(world,BackupOptions.defaults("main","test"),null,null);
+            }
+            repo.createBranch("pinned","2","test");
+            repo.createTag("protected","3","");
+            var keep = new RetentionPolicy(1,0,0,0);
+            var calls = new AtomicInteger();
+            assertEquals(1,repo.pruneBatch("main",keep,0,6,()->calls.incrementAndGet()<=2));
+            assertEquals(2,repo.pruneBatch("main",keep,0,2,()->true));
+            assertEquals(1,repo.pruneBatch("main",keep,1,8,()->true));
+            assertEquals(2,repo.resolveSnapshotInfo("pinned").id());
+            assertEquals(3,repo.resolveSnapshotInfo("3").id());
+            assertEquals(7,repo.resolveSnapshotInfo("main").id());
+            repo.restore("main",tmp.resolve("out"),null);
+            assertEquals("xxxxxxx",Files.readString(tmp.resolve("out/level.dat")));
+            assertTrue(repo.verify(null).ok());
         }
     }
 }

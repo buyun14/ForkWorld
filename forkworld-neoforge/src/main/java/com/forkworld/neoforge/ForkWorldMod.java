@@ -35,6 +35,7 @@ public final class ForkWorldMod {
         NeoForge.EVENT_BUS.addListener(this::onServerStopping);
         NeoForge.EVENT_BUS.addListener(this::onServerTickPost);
         NeoForge.EVENT_BUS.addListener(this::onPlayerLoggedOut);
+        NeoForge.EVENT_BUS.addListener(this::onPlayerLoggedIn);
         NeoForge.EVENT_BUS.addListener(EventPriority.LOWEST, this::onPlace);
         NeoForge.EVENT_BUS.addListener(EventPriority.LOWEST, this::onBreak);
     }
@@ -67,9 +68,13 @@ public final class ForkWorldMod {
         coordinator.onServerTick(event.getServer());
     }
 
+    private void onPlayerLoggedIn(PlayerEvent.PlayerLoggedInEvent event) {
+        if (event.getEntity().level().getServer() != null) coordinator.onPlayerLoggedIn();
+    }
+
     private void onPlayerLoggedOut(PlayerEvent.PlayerLoggedOutEvent event) {
         if (event.getEntity().level().getServer() != null) {
-            coordinator.onPlayerLoggedOut(event.getEntity().level().getServer());
+            coordinator.onPlayerLoggedOut(event.getEntity().getUUID());
         }
     }
 }

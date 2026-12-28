@@ -1,5 +1,6 @@
 package com.forkworld.web;
 
+import com.forkworld.core.model.BackupPolicy;
 import java.util.List;
 import java.util.Map;
 
@@ -8,6 +9,13 @@ import java.util.Map;
  * When running offline via forkworld-cli web, bridge is null.
  */
 public interface WebServerBridge {
+    default BackupPolicy backupPolicy() { return null; }
+    default BackupPolicy updateBackupPolicy(BackupPolicy expected, BackupPolicy next) {
+        throw new UnsupportedOperationException();
+    }
+    default String maintenanceState() { return ""; }
+    default int branchCap() { return 0; }
+
     record HotOpPreview(
             String token,
             String opType,

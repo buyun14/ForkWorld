@@ -1161,9 +1161,14 @@ public final class ForkWorldRepository implements AutoCloseable {
     // ==================== GFS Retention Policy ====================
 
     public synchronized int pruneWithPolicy(String branch, RetentionPolicy policy) throws IOException {
-        if (policy == null || policy.isUnlimited()) {
-            return 0;
-        }
+        if (policy == null || policy.isUnlimited()) return 0;
+        return pruneBatch(branch, policy, 0, Integer.MAX_VALUE, () -> true);
+    }
+
+    /** Limit automatic work and yield between independent transactions when the server becomes active. */
+    public synchronized int pruneBatch(String branch, RetentionPolicy policy, int cap, int limit,
+                                       java.util.function.BooleanSupplier allowed) throws IOException {
+        if (limit <= 0 || (policy.isUnlimited() && cap <= 0) || !allowed.getAsBoolean()) return 0;
         List<SnapshotInfo> snaps = listSnapshots(branch, 10000);
         if (snaps.isEmpty()) {
             return 0;
@@ -1176,6 +1181,10 @@ public final class ForkWorldRepository implements AutoCloseable {
                 keep.add(s.id());
             }
         }
+        for (var branchInfo : listBranches()) {
+            if (branchInfo.headSnapshotId() != null) keep.add(branchInfo.headSnapshotId());
+        }
+        var protectedIds = Set.copyOf(keep);
         // Keep N latest
         for (int i = 0; i < Math.min(policy.keepLatest(), snaps.size()); i++) {
             keep.add(snaps.get(i).id());
@@ -1201,9 +1210,12 @@ public final class ForkWorldRepository implements AutoCloseable {
             }
         }
         int deleted = 0;
-        for (int i = snaps.size() - 1; i >= 0; i--) {
+        // Collapse a consecutive run from newest to oldest. Copy a large baseline only once.
+        for (int i = 0; i < snaps.size() && deleted < limit; i++) {
             SnapshotInfo s = snaps.get(i);
-            if (!keep.contains(s.id())) {
+            if (protectedIds.contains(s.id())) continue;
+            if ((cap > 0 && i >= cap) || (!policy.isUnlimited() && !keep.contains(s.id()))) {
+                if (!allowed.getAsBoolean()) break;
                 deleteSnapshot(String.valueOf(s.id()));
                 deleted++;
             }
