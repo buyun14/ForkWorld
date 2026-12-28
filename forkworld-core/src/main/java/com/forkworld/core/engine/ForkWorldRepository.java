@@ -1270,11 +1270,74 @@ public final class ForkWorldRepository implements AutoCloseable {
         return out;
     }
 
+    private record TileRegion(long snapshotId, String dimension, int rx, int rz) {}
+
+    // Four neighboring tiles share one Anvil region. A full world can exceed the entire view
+    // budget, so resolve just that region by primary key and cache it independently.
+    private SnapshotState tileState(long id, String dim, int tx, int tz) throws IOException {
+        if (dim.equals("global") || !dim.contains(":")) return viewState(id);
+        var key = new TileRegion(id, dim, tx >> 1, tz >> 1);
+        var hit = (SnapshotState) cachedView(key);
+        if (hit != null) return hit;
+        String modern = WorldLayoutScanner.formatMc263RegionPath(dim, "region", tx * 16, tz * 16);
+        String suffix = "region/r." + key.rx + "." + key.rz + ".mca";
+        String legacy = switch (dim) {
+            case "minecraft:overworld" -> suffix;
+            case "minecraft:the_nether" -> "DIM-1/" + suffix;
+            case "minecraft:the_end" -> "DIM1/" + suffix;
+            default -> modern;
+        };
+        var full = (SnapshotState) cachedView(id);
+        var state = new SnapshotState();
+        if (full != null) {
+            for (String path : List.of(modern,legacy)) {
+                var slots = full.chunks.get(path);
+                if (slots != null) state.chunks.put(path, slots);
+            }
+            return state;
+        }
+        var conn = db.connection();
+        try (var parent = conn.prepareStatement("SELECT parent_id,is_checkpoint FROM snapshots WHERE id=? AND status='COMMITTED'");
+             var rows = conn.prepareStatement("""
+                    SELECT region_path,slot_index,deleted,blob_hash,orig_codec,timestamp FROM chunk_deltas
+                    WHERE snapshot_id=? AND region_path IN (?,?)
+                    """)) {
+            var chain = new ArrayList<Long>();
+            for (long cursor = id; cursor != 0;) {
+                chain.add(cursor);
+                parent.setLong(1,cursor);
+                try (var rs = parent.executeQuery()) {
+                    if (!rs.next()) throw new IOException("Incomplete tile snapshot chain");
+                    long previous = rs.getBoolean(2) ? 0 : rs.getLong(1);
+                    if (previous >= cursor) throw new IOException("Invalid snapshot parent");
+                    cursor = previous;
+                }
+            }
+            rows.setString(2,modern);
+            rows.setString(3,legacy);
+            for (long snapshot : chain.reversed()) {
+                rows.setLong(1,snapshot);
+                try (var rs = rows.executeQuery()) {
+                    while (rs.next()) {
+                        String path = rs.getString(1);
+                        int slot = rs.getInt(2);
+                        if (rs.getBoolean(3)) state.removeChunk(path,slot);
+                        else state.putChunk(path,slot,new ChunkRef(new ByteArrayKey(rs.getBytes(4)),rs.getInt(5),rs.getInt(6)));
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            throw new IOException("Cannot resolve tile region", e);
+        }
+        long count = state.chunks.values().stream().mapToLong(Map::size).sum();
+        return retainView(key,state,1024L + 256L * count);
+    }
+
     // Compare only the intersecting region. Rendering a tile never needs the global blob size index.
     public synchronized Map<Long, ChunkDiffEntry.DiffStatus> tileChanges(
             String refA, String refB, String dimension, int tx, int tz) throws IOException {
-        SnapshotState a = viewState(resolveSnapshotInfo(refA).id());
-        SnapshotState b = viewState(resolveSnapshotInfo(refB).id());
+        SnapshotState a = tileState(resolveSnapshotInfo(refA).id(), dimension, tx, tz);
+        SnapshotState b = tileState(resolveSnapshotInfo(refB).id(), dimension, tx, tz);
         Set<String> paths = new HashSet<>(a.chunks.keySet());
         paths.addAll(b.chunks.keySet());
         Map<Long, ChunkDiffEntry.DiffStatus> changes = new HashMap<>();
@@ -1482,7 +1545,7 @@ public final class ForkWorldRepository implements AutoCloseable {
             String snapshotRef, String dimension, int tileX, int tileZ) throws IOException {
         SnapshotState state;
         synchronized (this) {
-            state = viewState(resolveSnapshotInfo(snapshotRef).id());
+            state = tileState(resolveSnapshotInfo(snapshotRef).id(), dimension, tileX, tileZ);
         }
         // State is immutable after materialization. Hold a short WAL read transaction for
         // the tile, never the writer monitor during blob reads, hashing or decompression.
@@ -1521,7 +1584,9 @@ public final class ForkWorldRepository implements AutoCloseable {
             reader.setAutoCommit(false);
             try (PreparedStatement query = reader.prepareStatement("SELECT raw_size,codec,data FROM blobs WHERE hash=?")) {
                 Map<Long, byte[]> result = new HashMap<>();
-                for (var entry : selected.entrySet()) {
+                var ordered = new ArrayList<>(selected.entrySet());
+                ordered.sort(java.util.Comparator.comparing(entry -> entry.getValue().hash()));
+                for (var entry : ordered) {
                     result.put(entry.getKey(), readVerifiedBlob(query, entry.getValue()));
                 }
                 return result;

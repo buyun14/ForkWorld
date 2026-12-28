@@ -1538,7 +1538,14 @@
     }
   }
 
-  let inFlight = 0;
+  let inFlight = 0, tileDelay;
+  function settleTerrain() {
+    clearTimeout(tileDelay);
+    tileDelay = setTimeout(() => {
+      tileDelay = null;
+      if (page === 'map' && ready) draw();
+    }, 140);
+  }
   function cancelTilesOutside(keep = () => false) {
     for (const [key, entry] of state.tileImages) {
       if (!entry.loaded && !keep(entry)) {
@@ -1557,7 +1564,7 @@
         const key = `${layer}|${tx}|${tz}`;
         let entry = state.tileImages.get(key);
         if (!entry) {
-          if (inFlight >= 4) continue;
+          if (tileDelay || state.dragging || inFlight >= 2) continue;
           inFlight++;
           const img = new Image();
           entry = { img, loaded: false, layer, tx, tz };
@@ -1960,6 +1967,7 @@
       inspectSelection(r);
     } else if (state.dragging) {
       state.dragging = false;
+      settleTerrain();
       if (!moved && e.target === canvas) {
         const rect = canvas.getBoundingClientRect();
         const [wx, wz] = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
@@ -1982,6 +1990,7 @@
       const [afterX, afterZ] = screenToWorld(x, y);
       state.camX += wx - afterX;
       state.camZ += wz - afterZ;
+      settleTerrain();
       draw();
     },
     { passive: false },

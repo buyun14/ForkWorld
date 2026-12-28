@@ -58,4 +58,23 @@ class BackupPerformanceTest {
             assertTrue(repo.verify(null).ok());
         }
     }
+
+    @Test void tileResolvesLegacyAndModernPathsAcrossDeletion(@TempDir Path tmp) throws Exception {
+        Path world = Files.createDirectory(tmp.resolve("world"));
+        Files.writeString(world.resolve("level.dat"),"test");
+        Path legacy = world.resolve("DIM-1/region/r.-1.0.mca");
+        Path modern = world.resolve("dimensions/test/moon/region/r.0.0.mca");
+        AnvilRegionWriter.writeRegion(legacy,Map.of(31,chunk(31,23,1)));
+        AnvilRegionWriter.writeRegion(modern,Map.of(0,chunk(0,90,1),16,chunk(16,60,1)));
+        var opts = BackupOptions.defaults("main","test");
+        try (var repo = ForkWorldRepository.open(tmp.resolve("repo.db"))) {
+            repo.backup(world,opts,null,null);
+            AnvilRegionWriter.writeRegion(modern,Map.of(16,chunk(16,60,1)));
+            repo.backup(world,opts,null,null);
+            assertEquals(1,repo.readTileChunkNbts("2","minecraft:the_nether",-1,0).size());
+            assertTrue(repo.readTileChunkNbts("2","test:moon",0,0).isEmpty());
+            assertEquals(1,repo.readTileChunkNbts("2","test:moon",1,0).size());
+            assertEquals(ChunkDiffEntry.DiffStatus.DELETED,repo.tileChanges("1","2","test:moon",0,0).get(0L));
+        }
+    }
 }
