@@ -334,6 +334,27 @@ public final class ForkWorldWebServer implements AutoCloseable {
             inspect(ex, path, q);
             return;
         }
+        if (path.equals("/api/backup-policy")) {
+            ex.getResponseHeaders().set("Cache-Control", "private, no-store");
+            if (bridge == null || bridge.backupPolicy() == null) {
+                sendJson(ex, 409, Map.of("error","仅在线服务端支持备份策略"));
+                return;
+            }
+            if ("POST".equals(method)) {
+                if (!"1".equals(ex.getRequestHeaders().getFirst("X-ForkWorld-Policy")))
+                    throw new IllegalArgumentException("缺少策略请求标识");
+                byte[] body = ex.getRequestBody().readNBytes(4097);
+                if (body.length > 4096) throw new IllegalArgumentException("策略请求过大");
+                var change = PolicyChange.parse(new String(body, StandardCharsets.UTF_8));
+                bridge.updateBackupPolicy(change.expected(), change.next());
+            } else if (!"GET".equals(method)) {
+                sendJson(ex, 405, Map.of("error","不支持该方法"));
+                return;
+            }
+            sendJson(ex, 200, Map.of("policy", bridge.backupPolicy(), "maintenance", bridge.maintenanceState(),
+                    "branchCap", bridge.branchCap()));
+            return;
+        }
         if (path.equals("/api/tasks") && method.equals("GET")) {
             sendJson(ex,200,q.containsKey("analysis") ? tasks.analysis(q.get("analysis")) :
                     q.containsKey("id") ? tasks.task(q.get("id")) : tasks.list());

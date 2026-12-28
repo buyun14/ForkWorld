@@ -616,3 +616,12 @@ dialog .row {
 .inspectTable td > [data-resource] > .registryId { display: block; }
 .inspectTable td > [data-resource] > .registryId::before { content: none; }
 #profile .itemSearch { width: 100%; margin: 14px 0 0; }
+
+#backupPolicy { padding: 20px; border: 1px solid var(--line); background: white; border-radius: 12px; margin-bottom: 16px; }
+#backupPolicy h3 { font-size: 13px; margin-top: 20px; }
+.policyGrid, .policyRetention { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px 16px; }
+.policyRetention { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+#backupPolicy label { display: flex; gap: 6px; align-items: center; }
+#backupPolicy input[type=checkbox] { min-height: 0; }
+#backupPolicy input[type=number] { margin-left: auto; width: 78px; }
+#backupPolicy .row { justify-content: flex-end; }

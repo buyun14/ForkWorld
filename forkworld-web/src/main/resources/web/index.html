@@ -49,7 +49,32 @@
       </header>
       <div id="error" role="alert" hidden></div>
       <section id="home">
-        <h1>仓库概览</h1>
+        <h1>仓库概览 <button id="policyToggle" hidden aria-expanded="false" aria-controls="backupPolicy">备份策略</button></h1>
+        <form id="backupPolicy" hidden>
+          <h2>自动备份与维护 <small id="policyState" aria-live="polite"></small></h2>
+          <div class="policyGrid">
+            <label><input type="checkbox" name="scheduled" /> 定时备份</label>
+            <label>间隔（分钟） <input type="number" name="intervalMinutes" min="1" max="1440" required /></label>
+            <label><input type="checkbox" name="onlyOnline" /> 有人在线时才定时备份</label>
+            <label><input type="checkbox" name="lastLeave" /> 最后一人退出后备份</label>
+            <label><input type="checkbox" name="idleMaintenance" /> 仅空服启动自动清理</label>
+            <label>每次最多裁剪（份） <input type="number" name="batchLimit" min="1" max="64" required /></label>
+            <label><input type="checkbox" name="leanCapture" /> 自动备份减少主线程读盘</label>
+          </div>
+          <h3>分层保留 · 填 0 关闭该档，全部为 0 停用分层裁剪</h3>
+          <div class="policyRetention">
+            <label>最近快照 <input type="number" name="latest" min="0" max="1000" required /></label>
+            <label>小时 <input type="number" name="hourly" min="0" max="720" required /></label>
+            <label>天 <input type="number" name="daily" min="0" max="365" required /></label>
+            <label>周 <input type="number" name="weekly" min="0" max="104" required /></label>
+          </div>
+          <p id="policyNotice" class="muted"></p>
+          <p class="muted">离线备份独立于定时开关。减少主线程读盘时只同步预读 level.dat 和活跃玩家原档，其他文件由后台读取，时间点可能稍晚。已开始的单次裁剪或回收不会中途终止。</p>
+          <div class="row">
+            <button type="button" id="policyReload">重新读取</button>
+            <button class="primary" id="policySave" type="submit" disabled>检查并保存</button>
+          </div>
+        </form>
         <div id="topStats" class="metrics">正在读取仓库…</div>
         <div class="columns">
           <article>

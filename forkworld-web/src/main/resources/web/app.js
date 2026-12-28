@@ -767,6 +767,65 @@
     }
   }
 
+  const policyForm = $('backupPolicy');
+  let currentPolicy, policyLoading = false;
+  const policyFields = [...policyForm.querySelectorAll('input')];
+
+  function showPolicy(data) {
+    currentPolicy = data.policy;
+    for (const input of policyFields) {
+      const value = currentPolicy[input.name];
+      if (input.type === 'checkbox') input.checked = value;
+      else input.value = value;
+    }
+    $('policyState').textContent = data.maintenance;
+    $('policyNotice').textContent = (data.branchCap ? '另有每分支上限 ' + data.branchCap + ' 份。' : '') +
+      '保留每个分支头和带标签快照。空服维护期间若有人进入，会在下一次删除或 GC 前暂停。长期有人在线时请关注剩余空间。';
+    $('policySave').disabled = false;
+  }
+
+  async function readPolicy() {
+    if (policyLoading) return;
+    policyLoading = true;
+    $('policySave').disabled = true;
+    $('policyState').textContent = '读取中…';
+    try { showPolicy(await api('/api/backup-policy')); }
+    catch (e) { $('policyState').textContent = e.message; }
+    finally { policyLoading = false; }
+  }
+  $('policyToggle').onclick = () => {
+    policyForm.hidden = !policyForm.hidden;
+    $('policyToggle').setAttribute('aria-expanded', String(!policyForm.hidden));
+    if (!policyForm.hidden) readPolicy();
+  };
+  $('policyReload').onclick = readPolicy;
+  policyForm.onsubmit = e => {
+    e.preventDefault();
+    if (!currentPolicy || policyLoading) return;
+    const expected = currentPolicy, next = {}, changes = [];
+    for (const input of policyFields) {
+      const value = input.type === 'checkbox' ? input.checked : input.valueAsNumber;
+      const key = input.name;
+      next[key] = value;
+      const label = v => typeof v === 'boolean' ? (v ? '开' : '关') : v;
+      if (value !== expected[key])
+        changes.push(input.parentElement.textContent.trim() + '　' + label(expected[key]) + ' → ' + label(value));
+    }
+    if (!changes.length) return toast('没有变更');
+    const tighter = ['latest','hourly','daily','weekly'].some(k => next[k] < expected[k]) ||
+      (!expected.latest && !expected.hourly && !expected.daily && !expected.weekly &&
+        (next.latest || next.hourly || next.daily || next.weekly));
+    if (tighter) changes.push('保留范围可能缩小，后续自动维护可能永久删除旧快照。');
+    if (!next.idleMaintenance) changes.push('允许有人在线时裁剪与回收，可能增加磁盘等待。');
+    if (!next.scheduled && !next.lastLeave) changes.push('定时和离线备份均已关闭。');
+    changes.push('保存到服务端配置，仅影响后续任务。保存本身不触发备份或清理。');
+    showConfirmModal('确认修改备份策略', changes.join('\n'), async () => {
+      const data = await post('/api/backup-policy', {expected, next}, {'X-ForkWorld-Policy':'1'});
+      showPolicy(data);
+      toast('备份策略已保存');
+    }, '保存策略', [], !!tighter);
+  };
+
   async function refreshAll() {
     const epoch = ++refreshEpoch;
     $('btnRefresh').disabled = true;
@@ -775,6 +834,7 @@
       const [st, snaps] = await Promise.all([api('/api/status'), api('/api/snapshots?limit=100')]);
       if (epoch !== refreshEpoch) return;
       state.online = !!st.onlineServer;
+      $('policyToggle').hidden = !state.online;
       $('modeBadge').textContent = state.online ? '在线服务端' : '离线仓库';
       $('modeBadge').classList.toggle('online', state.online);
       $('btnBackup').hidden = $('hotOpSection').hidden = !state.online;
