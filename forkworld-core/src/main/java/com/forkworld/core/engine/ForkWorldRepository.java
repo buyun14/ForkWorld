@@ -217,11 +217,16 @@ public final class ForkWorldRepository implements AutoCloseable {
             boolean isCheckpoint = (parentId == null) || (distanceFromCheckpoint + 1 >= options.checkpointInterval());
             boolean useScanCache = !options.fullScan() && parentId != null;
 
-            SnapshotState parentState = parentId == null ? new SnapshotState() : resolveSnapshotState(parentId);
+            SnapshotState pinned = parentId == null ? null : (SnapshotState) cachedView(parentId);
+            SnapshotState parentState = parentId == null ? new SnapshotState()
+                    : pinned != null ? pinned : resolveSnapshotState(parentId);
             Map<String, CachedEntry> scanCache = useScanCache ? loadScanCache(branch) : new HashMap<>();
 
-            // Pre-load known blob hashes so we skip Zstd recompression and redundant DB lookups
-            Map<ByteArrayKey, Integer> blobRawSizes = loadAllBlobRawSizes();
+            // A small increment should not load every historical blob. Legacy snapshots without
+            // logical size and checkpoints still use the full accounting path.
+            long parentBytes = !isCheckpoint && useScanCache
+                    ? resolveSnapshotInfo(Long.toString(parentId)).logicalBytes() : 0;
+            var sizes = new BackupSizes(parentBytes > 0);
 
             WorldLayoutScanner.ScanResult scan = WorldLayoutScanner.scan(normalizedWorld, db.dbPath());
             long now = System.currentTimeMillis();
@@ -269,7 +274,7 @@ public final class ForkWorldRepository implements AutoCloseable {
                     byte[] data = preCaptured != null ? preCaptured : Files.readAllBytes(sf.absPath());
                     rawBytesProcessed += data.length;
                     ByteArrayKey hash = SqliteBlobStore.sha256(data);
-                    if (blobRawSizes.putIfAbsent(hash, data.length) == null) {
+                    if ((parentRef == null || !parentRef.hash().equals(hash)) && sizes.isNew(hash, data.length)) {
                         SqliteBlobStore.EncodedBlob enc = SqliteBlobStore.encode(data, options.zstdLevel());
                         newBlobs.add(enc);
                         newBlobsStored++;
@@ -297,7 +302,7 @@ public final class ForkWorldRepository implements AutoCloseable {
                 byte[] data = entry.getValue();
                 rawBytesProcessed += data.length;
                 ByteArrayKey hash = SqliteBlobStore.sha256(data);
-                if (blobRawSizes.putIfAbsent(hash, data.length) == null) {
+                if (sizes.isNew(hash, data.length)) {
                     SqliteBlobStore.EncodedBlob enc = SqliteBlobStore.encode(data, options.zstdLevel());
                     newBlobs.add(enc);
                     newBlobsStored++;
@@ -411,7 +416,7 @@ public final class ForkWorldRepository implements AutoCloseable {
                     readChunks++;
                     rawBytesProcessed += ce.rawBytes().length;
                     ByteArrayKey hash = SqliteBlobStore.sha256(ce.rawBytes());
-                    boolean isNewBlob = blobRawSizes.putIfAbsent(hash, ce.rawBytes().length) == null;
+                    boolean isNewBlob = sizes.isNew(hash, ce.rawBytes().length);
                     if (isNewBlob) {
                         SqliteBlobStore.EncodedBlob enc = SqliteBlobStore.encode(ce.rawBytes(), options.zstdLevel());
                         newBlobs.add(enc);
@@ -457,8 +462,21 @@ public final class ForkWorldRepository implements AutoCloseable {
             }
             for (Map<Integer, ChunkRef> m : currentState.chunks.values()) {
                 chunkCount += m.size();
-                for (ChunkRef cr : m.values()) {
-                    logicalBytes += blobRawSizes.getOrDefault(cr.hash(), 0);
+                if (parentBytes == 0) {
+                    for (ChunkRef cr : m.values()) logicalBytes += sizes.require(cr.hash());
+                }
+            }
+            if (parentBytes > 0) {
+                logicalBytes += parentBytes;
+                for (FileRef fr : parentState.files.values()) logicalBytes -= fr.fileSize();
+                for (var row : chunkDeltaRows) {
+                    String path = (String) row[0];
+                    int slot = (Integer) row[1];
+                    var old = parentState.chunks.getOrDefault(path, Map.of()).get(slot);
+                    var nowRef = currentState.chunks.getOrDefault(path, Map.of()).get(slot);
+                    if (old != null && nowRef != null && old.hash().equals(nowRef.hash())) continue;
+                    if (old != null) logicalBytes -= sizes.require(old.hash());
+                    if (nowRef != null) logicalBytes += sizes.require(nowRef.hash());
                 }
             }
             int playerCount = 0;
@@ -486,6 +504,8 @@ public final class ForkWorldRepository implements AutoCloseable {
             statsMap.put("newBlobsStored", newBlobsStored);
             statsMap.put("newStoredBytes", newStoredBytes);
             statsMap.put("durationMillis", durationMs);
+            statsMap.put("blobIndexProbes", sizes.probes);
+            statsMap.put("blobIndexLoaded", sizes.index != null);
             String statsJson = GSON.toJson(statsMap);
 
             long snapshotId;
@@ -525,6 +545,8 @@ public final class ForkWorldRepository implements AutoCloseable {
             }
 
             if (!newBlobs.isEmpty()) {
+                // Blobs are keyed by their hash in a WITHOUT ROWID table. Visit B-tree pages in key order.
+                newBlobs.sort(java.util.Comparator.comparing(SqliteBlobStore.EncodedBlob::hash));
                 try (PreparedStatement ps = conn.prepareStatement(
                         "INSERT OR IGNORE INTO blobs(hash, raw_size, stored_size, codec, data) VALUES (?, ?, ?, ?, ?)")) {
                     for (SqliteBlobStore.EncodedBlob enc : newBlobs) {
@@ -588,9 +610,13 @@ public final class ForkWorldRepository implements AutoCloseable {
 
             updateScanCache(conn, branch, scanCache, nextScanCache, useScanCache);
 
-            // Mark COMMITTED and advance branch head
-            try (PreparedStatement ps = conn.prepareStatement("UPDATE snapshots SET status = 'COMMITTED' WHERE id = ?")) {
-                ps.setLong(1, snapshotId);
+            // Include blob writes and delta inserts in the stored duration. The final log also
+            // measures commit + WAL checkpoint, which cannot be known inside this transaction.
+            statsMap.put("durationMillis", System.currentTimeMillis() - startMs);
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE snapshots SET status = 'COMMITTED', stats_json = ? WHERE id = ?")) {
+                ps.setString(1, GSON.toJson(statsMap));
+                ps.setLong(2, snapshotId);
                 ps.executeUpdate();
             }
             try (PreparedStatement ps = conn.prepareStatement("""
@@ -1836,6 +1862,49 @@ public final class ForkWorldRepository implements AutoCloseable {
         return map;
     }
 
+    private final class BackupSizes {
+        // Switch to the sequential path before many random B-tree lookups overwhelm a HDD.
+        private static final int MAX_PROBES = 128;
+        private final Map<ByteArrayKey,Integer> touched = new HashMap<>();
+        private Map<ByteArrayKey,Integer> index;
+        private int probes;
+
+        @SuppressWarnings("unchecked")
+        BackupSizes(boolean incremental) throws IOException {
+            index = (Map<ByteArrayKey,Integer>) cachedView("sizes");
+            if (!incremental && index == null) index = loadAllBlobRawSizes();
+        }
+
+        private Integer lookup(ByteArrayKey hash) throws SQLException, IOException {
+            var size = touched.get(hash);
+            if (size != null) return size;
+            if (index == null && probes >= MAX_PROBES) index = loadAllBlobRawSizes();
+            if (index != null) return index.get(hash);
+            probes++;
+            try (var q = db.connection().prepareStatement("SELECT raw_size FROM blobs WHERE hash=?")) {
+                q.setBytes(1, hash.bytes());
+                try (var rs = q.executeQuery()) {
+                    if (!rs.next()) return null;
+                    int bytes = rs.getInt(1);
+                    touched.put(hash, bytes);
+                    return bytes;
+                }
+            }
+        }
+
+        boolean isNew(ByteArrayKey hash, int bytes) throws SQLException, IOException {
+            if (lookup(hash) != null) return false;
+            touched.put(hash, bytes);
+            return true;
+        }
+
+        int require(ByteArrayKey hash) throws SQLException, IOException {
+            var bytes = lookup(hash);
+            if (bytes == null) throw new IOException("Missing blob referenced by snapshot: " + hash);
+            return bytes;
+        }
+    }
+
     private Map<ByteArrayKey, Integer> loadAllBlobRawSizes() throws IOException {
         Map<ByteArrayKey, Integer> sizes = new HashMap<>();
         try (Statement st = db.connection().createStatement();
@@ -1875,11 +1944,12 @@ public final class ForkWorldRepository implements AutoCloseable {
             Collections.sort(regionKeys);
             for (String rk : regionKeys) {
                 Map<Integer, ChunkRef> slots = state.chunks.get(rk);
+                byte[] regionName = rk.getBytes(StandardCharsets.UTF_8);
                 List<Integer> slotList = new ArrayList<>(slots.keySet());
                 Collections.sort(slotList);
                 for (Integer slot : slotList) {
                     md.update((byte) 'C');
-                    md.update(rk.getBytes(StandardCharsets.UTF_8));
+                    md.update(regionName);
                     md.update((byte) (slot >>> 8));
                     md.update((byte) (slot & 0xFF));
                     md.update(slots.get(slot).hash().bytes());

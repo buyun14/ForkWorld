@@ -6,7 +6,12 @@ import java.util.HexFormat;
 /**
  * Immutable byte-array wrapper usable as a Map/Set key for SHA-256 digests.
  */
-public final class ByteArrayKey {
+public final class ByteArrayKey implements Comparable<ByteArrayKey> {
+    @Override
+    public int compareTo(ByteArrayKey other) {
+        return Arrays.compareUnsigned(bytes, other.bytes);
+    }
+
     private static final HexFormat HEX = HexFormat.of();
 
     private final byte[] bytes;

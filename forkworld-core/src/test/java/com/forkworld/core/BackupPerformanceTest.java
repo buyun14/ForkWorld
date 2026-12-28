@@ -1,0 +1,61 @@
+package com.forkworld.core;
+
+import com.forkworld.core.anvil.*;
+import com.forkworld.core.engine.*;
+import com.forkworld.core.model.*;
+import com.forkworld.core.scanner.DirtyHint;
+import com.google.gson.JsonParser;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import static org.junit.jupiter.api.Assertions.*;
+
+class BackupPerformanceTest {
+    private static AnvilRegionReader.ChunkEntry chunk(int slot, int size, int stamp) {
+        byte[] bytes = new byte[size];
+        new Random(size).nextBytes(bytes);
+        return new AnvilRegionReader.ChunkEntry(slot, AnvilCompression.ZLIB, stamp, bytes);
+    }
+
+    @Test void deltaAccountingMatchesFullBackupAndFallsBackForBulkChanges(@TempDir Path tmp) throws Exception {
+        Path world = Files.createDirectory(tmp.resolve("world")), file = world.resolve("level.dat");
+        Path region = world.resolve("dimensions/minecraft/overworld/region/r.0.0.mca");
+        Path removed = region.resolveSibling("r.1.0.mca");
+        Files.writeString(file,"base");
+        AnvilRegionWriter.writeRegion(region,Map.of(0,chunk(0,200,1),1,chunk(1,320,1),2,chunk(2,80,1)));
+        AnvilRegionWriter.writeRegion(removed,Map.of(0,chunk(0,30,1)));
+        var opts = BackupOptions.defaults("main","test");
+        try (var repo = ForkWorldRepository.open(tmp.resolve("db"))) {
+            repo.backup(world,opts,null,null);
+            Files.delete(removed);
+            Files.writeString(file,"after");
+            AnvilRegionWriter.writeRegion(region,Map.of(0,chunk(0,230,2),2,chunk(2,80,2),3,chunk(3,230,2)));
+            var second = repo.backup(world,opts,null,null);
+            var head = repo.resolveSnapshotInfo("main");
+            assertEquals(545, head.logicalBytes());
+            assertEquals(2, second.newBlobsStored());
+            assertFalse(JsonParser.parseString(head.statsJson()).getAsJsonObject().get("blobIndexLoaded").getAsBoolean());
+            var cold = repo.backup(world,new BackupOptions("main","manual","full",true,3,50),null,null);
+            assertEquals(head.logicalBytes(),repo.resolveSnapshotInfo("main").logicalBytes());
+            assertEquals(head.contentHash(),repo.resolveSnapshotInfo("main").contentHash());
+            assertEquals(0,cold.newBlobsStored());
+            Map<Integer, AnvilRegionReader.ChunkEntry> bulk = new HashMap<>();
+            long expected = 5;
+            for (int i=0;i<160;i++) {
+                bulk.put(i,chunk(i,500+i,3));
+                expected += 500+i;
+            }
+            AnvilRegionWriter.writeRegion(region,bulk);
+            repo.backup(world,opts,null,null);
+            var large = repo.resolveSnapshotInfo("main");
+            assertEquals(expected,large.logicalBytes());
+            assertTrue(JsonParser.parseString(large.statsJson()).getAsJsonObject().get("blobIndexLoaded").getAsBoolean());
+            repo.backup(world,opts,new DirtyHint(false,Map.of(),Map.of("level.dat", "live".getBytes())),null);
+            assertEquals(expected-1,repo.resolveSnapshotInfo("main").logicalBytes());
+            assertTrue(repo.verify(null).ok());
+        }
+    }
+}
