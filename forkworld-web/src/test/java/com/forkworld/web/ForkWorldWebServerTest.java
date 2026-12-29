@@ -181,4 +181,123 @@ class ForkWorldWebServerTest {
             assertEquals((byte) 0x89, tile.body()[0]);
         }
     }
+
+    @Test
+    void esmStaticRoutesAndPathTraversalProtection(@TempDir Path tmp) throws Exception {
+        try (ForkWorldRepository repo = ForkWorldRepository.open(tmp.resolve("repo.db"));
+             ForkWorldWebServer web = new ForkWorldWebServer(repo, null, tmp, "127.0.0.1", 0, "sec")) {
+            web.start();
+            String base = "http://127.0.0.1:" + web.actualPort();
+            HttpClient client = HttpClient.newHttpClient();
+
+            var mainJs = client.send(HttpRequest.newBuilder(URI.create(base + "/js/main.js")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, mainJs.statusCode());
+            assertTrue(mainJs.headers().firstValue("Content-Type").orElse("").startsWith("application/javascript"));
+            assertEquals("no-cache", mainJs.headers().firstValue("Cache-Control").orElse(""));
+
+            var nestedJs = client.send(HttpRequest.newBuilder(URI.create(base + "/js/pages/map.js")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, nestedJs.statusCode());
+
+            // Traversal / malformed paths must not serve static files
+            var traversal = client.send(HttpRequest.newBuilder(URI.create(base + "/js/../index.html")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertNotEquals(200, traversal.statusCode());
+            var badExt = client.send(HttpRequest.newBuilder(URI.create(base + "/js/main.txt")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertNotEquals(200, badExt.statusCode());
+        }
+    }
+
+    @Test
+    void authLoginCatalogTagDeleteAndUsercache(@TempDir Path tmp) throws Exception {
+        Path world = tmp.resolve("world");
+        Path repoDb = tmp.resolve("forkworld/repo.db");
+        Files.createDirectories(world);
+        Files.createDirectories(repoDb.getParent());
+        Files.writeString(world.resolve("level.dat"), "TEST", StandardCharsets.UTF_8);
+
+        // Create usercache.json at server root (parent of repoDir)
+        String uuid = "12345678-1234-1234-1234-123456789abc";
+        Path usercache = tmp.resolve("usercache.json");
+        Files.writeString(usercache, "[{\"uuid\":\"" + uuid + "\",\"name\":\"SteveTest\"}]", StandardCharsets.UTF_8);
+
+        try (ForkWorldRepository repo = ForkWorldRepository.open(repoDb);
+             ForkWorldWebServer web = new ForkWorldWebServer(repo, null, tmp.resolve("exports"),
+                     "127.0.0.1", 0, "login-secret")) {
+            repo.backup(world, BackupOptions.defaults("main", "init"), DirtyHint.empty(), EnvironmentManifest.unknown());
+            web.start();
+            String base = "http://127.0.0.1:" + web.actualPort();
+            HttpClient client = HttpClient.newHttpClient();
+
+            // POST /api/auth rejects bad token, accepts valid token with HttpOnly cookie
+            var badAuth = client.send(HttpRequest.newBuilder(URI.create(base + "/api/auth"))
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"token\":\"wrong\"}")).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(401, badAuth.statusCode());
+
+            var goodAuth = client.send(HttpRequest.newBuilder(URI.create(base + "/api/auth"))
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"token\":\"login-secret\"}")).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, goodAuth.statusCode());
+            String cookie = goodAuth.headers().firstValue("Set-Cookie").orElse("");
+            assertTrue(cookie.contains("forkworld_token=login-secret"));
+            assertTrue(cookie.contains("HttpOnly"));
+
+            // No catalog yet -> hasServerCatalog=false, GET /api/catalog -> 404
+            var status0 = client.send(HttpRequest.newBuilder(URI.create(base + "/api/status"))
+                    .header("Authorization", "Bearer login-secret").GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertTrue(status0.body().contains("\"hasServerCatalog\":false"));
+            var cat404 = client.send(HttpRequest.newBuilder(URI.create(base + "/api/catalog"))
+                    .header("Authorization", "Bearer login-secret").GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(404, cat404.statusCode());
+
+            // Tag create & delete
+            var addTag = client.send(HttpRequest.newBuilder(URI.create(base + "/api/tags"))
+                    .header("Authorization", "Bearer login-secret")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"name\":\"v1\",\"ref\":\"1\",\"note\":\"n\"}")).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, addTag.statusCode());
+            var delTag = client.send(HttpRequest.newBuilder(URI.create(base + "/api/tags/v1"))
+                    .header("Authorization", "Bearer login-secret").DELETE().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, delTag.statusCode());
+            assertTrue(delTag.body().contains("\"deleted\":true"));
+
+            // knownNames from usercache.json
+            var players = client.send(HttpRequest.newBuilder(URI.create(base + "/api/players?ref=1"))
+                    .header("Authorization", "Bearer login-secret").GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, players.statusCode());
+            assertTrue(players.body().contains("SteveTest"));
+
+            // Malformed usercache must not break /api/players
+            Thread.sleep(20);
+            Files.writeString(usercache, "{broken-json", StandardCharsets.UTF_8);
+            var players2 = client.send(HttpRequest.newBuilder(URI.create(base + "/api/players?ref=1"))
+                    .header("Authorization", "Bearer login-secret").GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, players2.statusCode());
+            assertTrue(players2.body().contains("\"knownNames\":{}"));
+
+            // Restart with optional items-catalog.json present
+            Files.writeString(repoDb.resolveSibling("items-catalog.json"),
+                    "{\"names\":{\"test:gem\":\"宝石\"}}", StandardCharsets.UTF_8);
+            web.close();
+            web.start();
+            String base2 = "http://127.0.0.1:" + web.actualPort();
+            var status1 = client.send(HttpRequest.newBuilder(URI.create(base2 + "/api/status"))
+                    .header("Authorization", "Bearer login-secret").GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertTrue(status1.body().contains("\"hasServerCatalog\":true"));
+            var cat200 = client.send(HttpRequest.newBuilder(URI.create(base2 + "/api/catalog"))
+                    .header("Authorization", "Bearer login-secret").GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, cat200.statusCode());
+            assertTrue(cat200.body().contains("宝石"));
+        }
+    }
 }

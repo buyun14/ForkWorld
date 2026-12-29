@@ -16,6 +16,8 @@ import com.forkworld.core.render.ChunkTopDownRenderer;
 import com.forkworld.core.render.MaterialScanner;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
@@ -29,7 +31,9 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.io.ByteArrayOutputStream;
@@ -39,9 +43,11 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Executors;
+import java.util.regex.Pattern;
 
 /**
  * Lightweight embedded Web management server using JDK 25 built-in HttpServer.
@@ -52,6 +58,12 @@ public final class ForkWorldWebServer implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger("ForkWorld-Web");
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
     private static final String COOKIE_NAME = "forkworld_token";
+    private static final Pattern ESM_PATH = Pattern.compile("^/js/[a-z0-9_-]+(?:/[a-z0-9_-]+)?\\.js$");
+    private static final Pattern UUID_PATTERN = Pattern.compile(
+            "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
+    private static final long MAX_CATALOG_BYTES = 32L * 1024 * 1024;
+    private static final long MAX_USERCACHE_BYTES = 4L * 1024 * 1024;
+    private record CachedNames(Path path, long modifiedMillis, Map<String, String> names) {}
     // Bound concurrent tile buffers and read-only connections independently of HTTP threads.
     private final java.util.concurrent.Semaphore tileSlots = new java.util.concurrent.Semaphore(2, true);
     private final ResponseCache responses = new ResponseCache();
@@ -65,6 +77,8 @@ public final class ForkWorldWebServer implements AutoCloseable {
     private final int requestedPort;
     private final String token;
     private Map<String, Integer> colors = Map.of();
+    private volatile Path serverCatalog;
+    private volatile CachedNames cachedUsernames;
     private HttpServer server;
 
     public ForkWorldWebServer(ForkWorldRepository repository, WebServerBridge bridge,
@@ -106,6 +120,20 @@ public final class ForkWorldWebServer implements AutoCloseable {
                 LOGGER.info("Loaded {} precomputed block colors", colors.size());
             } catch (IOException e) {
                 LOGGER.warn("Using built-in block colors: {}", e.getMessage());
+            }
+        }
+        Path catalog = repository.dbPath().resolveSibling("items-catalog.json");
+        serverCatalog = null;
+        if (Files.isRegularFile(catalog)) {
+            try {
+                if (Files.size(catalog) <= MAX_CATALOG_BYTES) {
+                    serverCatalog = catalog;
+                    LOGGER.info("Serving optional item catalog: {}", catalog);
+                } else {
+                    LOGGER.warn("Ignoring oversized item catalog (> 32 MiB): {}", catalog);
+                }
+            } catch (IOException e) {
+                LOGGER.warn("Could not inspect item catalog: {}", e.getMessage());
             }
         }
         server = HttpServer.create(new InetSocketAddress(bindHost, requestedPort), 0);
@@ -155,13 +183,18 @@ public final class ForkWorldWebServer implements AutoCloseable {
 
         try {
             // Static UI assets served with cookie bootstrap when ?token=... is present
-            if (path.equals("/") || path.equals("/index.html") || path.equals("/app.js") || path.equals("/names.js") || path.equals("/style.css")) {
+            if (isStaticAsset(path)) {
                 String qTok = query.get("token");
-                if (qTok != null && qTok.equals(token)) {
+                if (qTok != null && constantTimeEquals(token, qTok)) {
                     ex.getResponseHeaders().add("Set-Cookie",
                             COOKIE_NAME + "=" + token + "; Path=/; HttpOnly; SameSite=Strict");
                 }
                 serveStatic(ex, path.equals("/") ? "/index.html" : path);
+                return;
+            }
+
+            if (path.equals("/api/auth") && method.equals("POST")) {
+                handleAuth(ex);
                 return;
             }
 
@@ -315,7 +348,8 @@ public final class ForkWorldWebServer implements AutoCloseable {
             } else {
                 result = jsonBytes(Map.of("players", reader.players(Long.parseLong(ref)),
                         "recovery", recovery == null ? Map.of("mode", "disabled") : recovery.status(),
-                        "online", bridge == null ? Map.of() : bridge.onlinePlayers()));
+                        "online", bridge == null ? Map.of() : bridge.onlinePlayers(),
+                        "knownNames", loadKnownPlayerNames()));
             }
         } finally {
             inspection.release();
@@ -413,6 +447,21 @@ public final class ForkWorldWebServer implements AutoCloseable {
                 }
             }
         }
+        if ("GET".equals(method) && path.equals("/api/catalog")) {
+            Path catalog = serverCatalog;
+            if (catalog == null || !Files.isRegularFile(catalog)) {
+                sendJson(ex, 404, Map.of("error", "Server catalog not configured"));
+                return;
+            }
+            if (Files.size(catalog) > MAX_CATALOG_BYTES) {
+                sendJson(ex, 413, Map.of("error", "Server catalog exceeds 32 MiB limit"));
+                return;
+            }
+            ex.getResponseHeaders().set("Cache-Control", "private, max-age=300");
+            sendJsonBytes(ex, Files.readAllBytes(catalog));
+            return;
+        }
+
         if ("GET".equals(method) && path.equals("/api/status")) {
             RepositoryStats stats = repository.stats();
             Map<String, Object> out = new LinkedHashMap<>();
@@ -420,6 +469,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
             out.put("repoPath", repository.dbPath().toString());
             out.put("stats", stats);
             out.put("materialColors", colors.size());
+            out.put("hasServerCatalog", serverCatalog != null && Files.isRegularFile(serverCatalog));
             out.put("webPerformance", Map.of("requests", requests.sum(),
                     "elapsedMillis", elapsed.sum() / 1_000_000, "cache", responses.stats()));
             out.put("compressionPercent", Math.round(stats.compressionRatio() * 1000.0) / 10.0);
@@ -435,7 +485,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
 
         if ("GET".equals(method) && path.equals("/api/snapshots")) {
             String branch = q.get("branch");
-            int limit = parseInt(q.get("limit"), 100);
+            int limit = Math.max(1, Math.min(2000, parseInt(q.get("limit"), 100)));
             List<SnapshotInfo> list = repository.listSnapshots(branch, limit);
             List<Map<String, Object>> payload = new ArrayList<>(list.size());
             for (SnapshotInfo s : list) {
@@ -695,20 +745,101 @@ public final class ForkWorldWebServer implements AutoCloseable {
         sendJson(ex, 404, Map.of("error", "Unknown endpoint: " + method + " " + path));
     }
 
+    private static boolean isStaticAsset(String path) {
+        if (path == null || path.contains("..")) return false;
+        return path.equals("/") || path.equals("/index.html") || path.equals("/names.js")
+                || path.equals("/style.css") || ESM_PATH.matcher(path).matches();
+    }
+
+    private static boolean constantTimeEquals(String a, String b) {
+        if (a == null || b == null) return false;
+        return MessageDigest.isEqual(a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void handleAuth(HttpExchange ex) throws IOException {
+        byte[] raw = ex.getRequestBody().readNBytes(513);
+        if (raw.length > 512) {
+            sendJson(ex, 400, Map.of("error", "认证请求过大"));
+            return;
+        }
+        String supplied = "";
+        try {
+            JsonObject body = GSON.fromJson(new String(raw, StandardCharsets.UTF_8), JsonObject.class);
+            if (body != null && body.has("token") && body.get("token").isJsonPrimitive()) {
+                supplied = body.get("token").getAsString().trim();
+            }
+        } catch (RuntimeException e) {
+            sendJson(ex, 400, Map.of("error", "认证请求格式错误"));
+            return;
+        }
+        if (constantTimeEquals(token, supplied)) {
+            ex.getResponseHeaders().add("Set-Cookie",
+                    COOKIE_NAME + "=" + token + "; Path=/; HttpOnly; SameSite=Strict");
+            sendJson(ex, 200, Map.of("ok", true));
+        } else {
+            sendJson(ex, 401, Map.of("error", "访问令牌无效"));
+        }
+    }
+
+    private Map<String, String> loadKnownPlayerNames() {
+        Path repoParent = repository.dbPath().toAbsolutePath().normalize().getParent();
+        if (repoParent == null) return Map.of();
+        Path[] candidates = repoParent.getParent() == null
+                ? new Path[]{repoParent.resolve("usercache.json")}
+                : new Path[]{repoParent.getParent().resolve("usercache.json"), repoParent.resolve("usercache.json")};
+        Path found = null;
+        for (Path candidate : candidates) {
+            if (Files.isRegularFile(candidate)) {
+                found = candidate;
+                break;
+            }
+        }
+        if (found == null) return Map.of();
+        try {
+            long size = Files.size(found);
+            if (size <= 0 || size > MAX_USERCACHE_BYTES) return Map.of();
+            long modified = Files.getLastModifiedTime(found).toMillis();
+            CachedNames cached = cachedUsernames;
+            if (cached != null && cached.path.equals(found) && cached.modifiedMillis == modified) {
+                return cached.names;
+            }
+            String text = Files.readString(found, StandardCharsets.UTF_8);
+            JsonArray arr = GSON.fromJson(text, JsonArray.class);
+            if (arr == null) return Map.of();
+            Map<String, String> map = new LinkedHashMap<>();
+            for (JsonElement el : arr) {
+                if (!el.isJsonObject()) continue;
+                JsonObject obj = el.getAsJsonObject();
+                if (!obj.has("uuid") || !obj.has("name")) continue;
+                String uuid = obj.get("uuid").getAsString().trim();
+                String name = obj.get("name").getAsString().trim();
+                if (uuid.length() == 36 && UUID_PATTERN.matcher(uuid).matches()
+                        && !name.isEmpty() && name.length() <= 64) {
+                    map.putIfAbsent(uuid.toLowerCase(Locale.ROOT), name);
+                }
+            }
+            Map<String, String> immutable = Collections.unmodifiableMap(map);
+            cachedUsernames = new CachedNames(found, modified, immutable);
+            return immutable;
+        } catch (IOException | RuntimeException e) {
+            return Map.of();
+        }
+    }
+
     private boolean isAuthorized(HttpExchange ex, Map<String, String> query) {
         String auth = ex.getRequestHeaders().getFirst("Authorization");
-        if (auth != null && auth.startsWith("Bearer ") && token.equals(auth.substring(7).trim())) {
+        if (auth != null && auth.startsWith("Bearer ") && constantTimeEquals(token, auth.substring(7).trim())) {
             return true;
         }
         String qTok = query.get("token");
-        if (qTok != null && token.equals(qTok)) {
+        if (qTok != null && constantTimeEquals(token, qTok)) {
             return true;
         }
         String cookie = ex.getRequestHeaders().getFirst("Cookie");
         if (cookie != null) {
             for (String part : cookie.split(";")) {
                 String p = part.trim();
-                if (p.startsWith(COOKIE_NAME + "=") && token.equals(p.substring(COOKIE_NAME.length() + 1))) {
+                if (p.startsWith(COOKIE_NAME + "=") && constantTimeEquals(token, p.substring(COOKIE_NAME.length() + 1))) {
                     return true;
                 }
             }
@@ -727,6 +858,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
                     : resourcePath.endsWith(".js") ? "application/javascript; charset=utf-8"
                     : resourcePath.endsWith(".css") ? "text/css; charset=utf-8"
                     : "application/octet-stream";
+            ex.getResponseHeaders().set("Cache-Control", "no-cache");
             sendBytes(ex, 200, mime, bytes);
         }
     }
