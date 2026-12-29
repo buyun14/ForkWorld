@@ -24,12 +24,26 @@ public final class MaterialScanner implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(MaterialScanner.class);
     private static final Gson GSON = new Gson();
     private static final List<String> SLOTS = List.of("up", "top", "all", "end", "texture", "particle", "side");
+    private static final List<String> ITEM_SLOTS = List.of(
+            "layer0", "layer1", "all", "front", "side", "top", "up", "0", "texture", "particle");
     private final Map<String, ZipFile> assets = new HashMap<>();
     private final List<ZipFile> opened = new ArrayList<>();
     private final List<Path> temporary = new ArrayList<>();
     private final Map<String, Integer> sampled = new HashMap<>();
+    private final Map<String, byte[]> iconBytesCache = new HashMap<>();
     private long nestedRemaining = 512L << 20;
     private int skipped;
+
+    public record JarAssets(
+            Map<String, String> names,
+            Map<String, String> dimensions,
+            Map<String, String> entities,
+            Map<String, String> components,
+            Map<String, byte[]> icons,
+            Map<String, Integer> colors,
+            int blockDefinitions,
+            int skipped
+    ) {}
 
     public record Palette(String fingerprint, int definitions, int skipped, Map<String, Integer> colors) {
         public Palette {
@@ -188,54 +202,24 @@ public final class MaterialScanner implements AutoCloseable {
         Map<String,String> dimensions = new TreeMap<>(), entities = new TreeMap<>(), components = new TreeMap<>();
         long available = 24L << 20;
         for (var jar : jars) {
-            try (var scan = new MaterialScanner()) {
-                scan.index(jar, 0);
-                for (String path : new TreeSet<>(scan.assets.keySet())) {
-                    if (path.endsWith("/lang/zh_cn.json") || path.endsWith("/lang/en_us.json")) {
-                        try {
-                            for (var pair : scan.json(path).entrySet()) {
-                                String[] parts = pair.getKey().split("\\.", 3);
-                                if (parts.length != 3 || !pair.getValue().isJsonPrimitive()) continue;
-                                var labels = switch (parts[0]) {
-                                    case "item", "block" -> names;
-                                    case "dimension", "planet" -> dimensions;
-                                    case "entity" -> entities;
-                                    case "component", "data_component_type" -> components;
-                                    default -> null;
-                                };
-                                if (labels == null) continue;
-                                String key = parts[1] + ":" + parts[2], text = pair.getValue().getAsString();
-                                if (text.length() > 160 || labels.size() >= 60000) continue;
-                                if (path.endsWith("zh_cn.json")) labels.put(key, text);
-                                else labels.putIfAbsent(key, text);
-                            }
-                        } catch (IOException | RuntimeException bad) {
-                            LOG.warn("Skipping unreadable translations: {}", path);
-                        }
-                    } else if (available > 0 && path.endsWith(".png") &&
-                            (path.contains("/textures/item/") || path.contains("/textures/block/"))) {
-                        String[] parts = path.split("/", 5);
-                        if (parts.length != 5 || parts[4].length() > 160) continue;
-                        String id = parts[1] + ":" + parts[4].substring(0, parts[4].length() - 4);
-                        var zip = scan.assets.get(path);
-                        var entry = zip.getEntry(path);
-                        if (entry.getSize() < 24 || entry.getSize() > 32768) continue;
-                        try (var in = zip.getInputStream(entry)) {
-                            byte[] png = in.readNBytes(32769);
-                            if (png.length < 24 || png.length > 32768) continue;
-                            var header = java.nio.ByteBuffer.wrap(png);
-                            int width = header.getInt(16), height = header.getInt(20);
-                            if (header.getLong(0) != 0x89504e470d0a1a0aL || width < 1 || width > 128 || height != width) continue;
-                            icons.put(id, Base64.getEncoder().encodeToString(png));
-                            available -= png.length;
-                        }
-                    }
-                }
+            JarAssets scanned = scanJar(jar, delay, false);
+            mergeTranslations(names, scanned.names());
+            mergeTranslations(dimensions, scanned.dimensions());
+            mergeTranslations(entities, scanned.entities());
+            mergeTranslations(components, scanned.components());
+            for (var e : scanned.icons().entrySet()) {
+                if (available <= 0) break;
+                byte[] png = e.getValue();
+                if (png.length > 32768) continue;
+                icons.put(e.getKey(), Base64.getEncoder().encodeToString(png));
+                available -= png.length;
             }
-            try { Thread.sleep(delay); }
-            catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new InterruptedIOException();
+            if (delay > 0) {
+                try { Thread.sleep(delay); }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new InterruptedIOException();
+                }
             }
         }
         if (names.isEmpty() && icons.isEmpty() && dimensions.isEmpty() && entities.isEmpty() && components.isEmpty())
@@ -244,6 +228,276 @@ public final class MaterialScanner implements AutoCloseable {
             GSON.toJson(Map.of("names", names, "icons", icons, "dimensions", dimensions,
                     "entities", entities, "components", components), out);
         }
+    }
+
+    private static void mergeTranslations(Map<String, String> target, Map<String, String> src) {
+        for (var e : src.entrySet()) {
+            if (target.size() >= 60000 && !target.containsKey(e.getKey())) break;
+            target.put(e.getKey(), e.getValue());
+        }
+    }
+
+    /** Extract translations, model-aware icons, and optionally top-down block colors from a single JAR. */
+    static JarAssets scanJar(Path jar, int delayMillis, boolean includeColors) throws IOException {
+        Map<String, String> names = new TreeMap<>();
+        Map<String, String> dimensions = new TreeMap<>();
+        Map<String, String> entities = new TreeMap<>();
+        Map<String, String> components = new TreeMap<>();
+        Map<String, byte[]> icons = new TreeMap<>();
+        Map<String, Integer> colors = new TreeMap<>();
+        int blockDefs = 0;
+        int skippedCount;
+        try (var scan = new MaterialScanner()) {
+            scan.index(jar, 0);
+            scan.extractTranslations(names, dimensions, entities, components);
+            scan.extractIcons(icons, delayMillis);
+            if (includeColors) {
+                Palette pal = scan.build("jar", delayMillis);
+                colors.putAll(pal.colors());
+                blockDefs = pal.definitions();
+            }
+            skippedCount = scan.skipped;
+        }
+        return new JarAssets(names, dimensions, entities, components, icons, colors, blockDefs, skippedCount);
+    }
+
+    private static boolean hasHan(String s) {
+        if (s == null) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= '\u3400' && c <= '\u9fff') return true;
+        }
+        return false;
+    }
+
+    private void extractTranslations(Map<String, String> names, Map<String, String> dimensions,
+                                     Map<String, String> entities, Map<String, String> components) {
+        List<String> langPaths = assets.keySet().stream()
+                .filter(p -> p.endsWith("/lang/zh_cn.json") || p.endsWith("/lang/en_us.json"))
+                .sorted()
+                .toList();
+        for (String path : langPaths) {
+            boolean isZh = path.endsWith("/lang/zh_cn.json");
+            try {
+                for (var pair : json(path).entrySet()) {
+                    if (!pair.getValue().isJsonPrimitive()) continue;
+                    String rawKey = pair.getKey();
+                    int d1 = rawKey.indexOf('.');
+                    if (d1 <= 0) continue;
+                    int d2 = rawKey.indexOf('.', d1 + 1);
+                    if (d2 <= d1 + 1 || d2 >= rawKey.length() - 1) continue;
+                    String kind = rawKey.substring(0, d1);
+                    String ns = rawKey.substring(d1 + 1, d2);
+                    String sub = rawKey.substring(d2 + 1);
+                    var labels = switch (kind) {
+                        case "item", "block" -> names;
+                        case "dimension", "planet" -> dimensions;
+                        case "entity" -> entities;
+                        case "component", "data_component_type" -> components;
+                        default -> null;
+                    };
+                    if (labels == null) continue;
+                    String text = pair.getValue().getAsString();
+                    if (text.length() > 160 || labels.size() >= 60000) continue;
+                    String key = ns + ":" + sub;
+                    putLang(labels, key, text, isZh);
+                    if ((labels == dimensions || labels == components) && sub.indexOf('.') >= 0) {
+                        putLang(labels, ns + ":" + sub.replace('.', '/'), text, isZh);
+                    }
+                }
+            } catch (IOException | RuntimeException bad) {
+                LOG.warn("Skipping unreadable translations: {}", path);
+            }
+        }
+    }
+
+    private static void putLang(Map<String, String> labels, String key, String text, boolean isZh) {
+        String prev = labels.get(key);
+        if (isZh || prev == null || (hasHan(text) && !hasHan(prev))) {
+            if (isZh || prev == null || !hasHan(prev)) {
+                labels.put(key, text);
+            }
+        }
+    }
+
+    private void extractIcons(Map<String, byte[]> icons, int delayMillis) throws IOException {
+        List<String> keys = new ArrayList<>(assets.keySet());
+        Collections.sort(keys);
+        int processed = 0;
+
+        // Pass 1: MC 1.21.4+ / 26.3 client item definitions (assets/<ns>/items/<id>.json)
+        for (String path : keys) {
+            if (!path.endsWith(".json") || !path.contains("/items/")) continue;
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+            String[] parts = path.split("/", 4);
+            if (parts.length != 4 || !parts[2].equals("items") || parts[3].length() > 160) continue;
+            String id = parts[1] + ":" + parts[3].substring(0, parts[3].length() - 5);
+            if (icons.containsKey(id)) continue;
+            throttle(++processed, delayMillis);
+            try {
+                JsonObject def = json(path);
+                String modelId = extractModelId(def, 0);
+                if (modelId == null) continue;
+                String pngPath = resolveItemTexture(modelId);
+                if (pngPath == null) continue;
+                byte[] png = readIconPng(pngPath);
+                if (png != null) icons.put(id, png);
+            } catch (IOException | RuntimeException e) {
+                LOG.debug("Cannot resolve item definition {}", id, e);
+            }
+        }
+
+        // Pass 2: Legacy/direct item models (assets/<ns>/models/item/<id>.json)
+        for (String path : keys) {
+            if (!path.endsWith(".json") || !path.contains("/models/item/")) continue;
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+            String[] parts = path.split("/", 5);
+            if (parts.length != 5 || !parts[2].equals("models") || !parts[3].equals("item") || parts[4].length() > 160) continue;
+            String sub = parts[4].substring(0, parts[4].length() - 5);
+            String id = parts[1] + ":" + sub;
+            if (icons.containsKey(id)) continue;
+            throttle(++processed, delayMillis);
+            try {
+                String pngPath = resolveItemTexture(parts[1] + ":item/" + sub);
+                if (pngPath == null) continue;
+                byte[] png = readIconPng(pngPath);
+                if (png != null) icons.put(id, png);
+            } catch (IOException | RuntimeException e) {
+                LOG.debug("Cannot resolve item model {}", id, e);
+            }
+        }
+
+        // Pass 3: Direct texture name fallback (textures/item/*.png then textures/block/*.png)
+        for (String folder : List.of("/textures/item/", "/textures/block/")) {
+            for (String path : keys) {
+                if (!path.endsWith(".png") || !path.contains(folder)) continue;
+                String[] parts = path.split("/", 5);
+                if (parts.length != 5 || parts[4].length() > 160) continue;
+                String id = parts[1] + ":" + parts[4].substring(0, parts[4].length() - 4);
+                if (icons.containsKey(id)) continue;
+                byte[] png = readIconPng(path);
+                if (png != null) icons.put(id, png);
+            }
+        }
+    }
+
+    private static void throttle(int count, int delayMillis) throws IOException {
+        if (delayMillis > 0 && count % 32 == 0) {
+            try {
+                Thread.sleep(delayMillis);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException();
+            }
+        }
+    }
+
+    private static String extractModelId(JsonElement element, int depth) {
+        if (element == null || depth > 12) return null;
+        if (element.isJsonPrimitive() && element.getAsJsonPrimitive().isString()) {
+            return element.getAsString();
+        }
+        if (element.isJsonArray()) {
+            for (JsonElement child : element.getAsJsonArray()) {
+                String found = extractModelId(child, depth + 1);
+                if (found != null) return found;
+            }
+            return null;
+        }
+        if (!element.isJsonObject()) return null;
+        JsonObject obj = element.getAsJsonObject();
+        if (obj.has("model")) {
+            JsonElement m = obj.get("model");
+            if (m.isJsonPrimitive() && m.getAsJsonPrimitive().isString()) {
+                return m.getAsString();
+            }
+            String nested = extractModelId(m, depth + 1);
+            if (nested != null) return nested;
+        }
+        for (String key : List.of("fallback", "on_true", "on_false", "base", "cases", "models", "entries")) {
+            if (obj.has(key)) {
+                String found = extractModelId(obj.get(key), depth + 1);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private String resolveItemTexture(String modelId) throws IOException {
+        String id = modelId;
+        Map<String, String> textures = new LinkedHashMap<>();
+        Set<String> visited = new HashSet<>();
+        while (visited.size() < 24 && visited.add(id)) {
+            String path = asset("models", id, ".json");
+            if (!assets.containsKey(path)) break;
+            JsonObject model = json(path);
+            if (model.has("textures") && model.get("textures").isJsonObject()) {
+                for (var slot : model.getAsJsonObject("textures").entrySet()) {
+                    var v = slot.getValue();
+                    if (v.isJsonObject()) v = v.getAsJsonObject().get("sprite");
+                    if (v != null && v.isJsonPrimitive()) textures.putIfAbsent(slot.getKey(), v.getAsString());
+                }
+            }
+            if (!model.has("parent") || !model.get("parent").isJsonPrimitive()) break;
+            id = model.get("parent").getAsString();
+        }
+        if (textures.isEmpty()) return null;
+        List<String> candidates = new ArrayList<>();
+        for (String slot : ITEM_SLOTS) {
+            String v = textures.get(slot);
+            if (v != null) candidates.add(v);
+        }
+        for (String v : textures.values()) {
+            if (v != null && !v.startsWith("#")) candidates.add(v);
+        }
+        for (String candidate : candidates) {
+            String ref = candidate;
+            for (int i = 0; i < 24 && ref != null && ref.startsWith("#"); i++) {
+                ref = textures.get(ref.substring(1));
+            }
+            if (ref == null || ref.startsWith("#")) continue;
+            String png = asset("textures", ref, ".png");
+            if (assets.containsKey(png)) return png;
+        }
+        return null;
+    }
+
+    private byte[] readIconPng(String path) throws IOException {
+        if (iconBytesCache.containsKey(path)) return iconBytesCache.get(path);
+        var zip = assets.get(path);
+        if (zip == null) return null;
+        var entry = zip.getEntry(path);
+        if (entry == null || entry.getSize() < 24 || entry.getSize() > 131072) {
+            iconBytesCache.put(path, null);
+            return null;
+        }
+        byte[] result = null;
+        try (var in = zip.getInputStream(entry)) {
+            byte[] png = in.readNBytes(131073);
+            if (png.length >= 24 && png.length <= 131072) {
+                var header = java.nio.ByteBuffer.wrap(png);
+                if (header.getLong(0) == 0x89504e470d0a1a0aL) {
+                    int width = header.getInt(16);
+                    int height = header.getInt(20);
+                    if (width >= 1 && width <= 128 && height == width && png.length <= 65536) {
+                        result = png;
+                    } else if (width >= 1 && width <= 128 && height > width && height % width == 0 && height <= 4096) {
+                        var img = ImageIO.read(new ByteArrayInputStream(png));
+                        if (img != null && img.getWidth() == width && img.getHeight() >= width) {
+                            var frame = img.getSubimage(0, 0, width, width);
+                            var out = new ByteArrayOutputStream();
+                            if (ImageIO.write(frame, "png", out) && out.size() <= 65536) {
+                                result = out.toByteArray();
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            LOG.debug("Skipping unreadable icon {}", path, e);
+        }
+        iconBytesCache.put(path, result);
+        return result;
     }
 
     private Palette build(String key, int delayMillis) throws IOException {

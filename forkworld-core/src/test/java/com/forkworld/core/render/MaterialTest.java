@@ -122,4 +122,70 @@ class MaterialTest {
             assertEquals(0x123456,pixels.rgb256()[255]);
         }
     }
+
+    @Test void modelAwareIconsAnimatedCropAndIncrementalCache(@TempDir Path tmp) throws Exception {
+        Path mods = Files.createDirectories(tmp.resolve("mods"));
+        Path cacheDir = tmp.resolve("asset-cache");
+        Path paletteOut = tmp.resolve(MaterialScanner.FILE);
+
+        Path modA = mods.resolve("a.jar");
+        try (var zip = new ZipOutputStream(Files.newOutputStream(modA))) {
+            entry(zip, "lang/zh_cn", "{\"item.test.tank\":\"流体罐\",\"block.test.machine\":\"机器\"}");
+            entry(zip, "blockstates/machine", "{\"variants\":{\"\":{\"model\":\"test:block/machine\"}}}");
+            entry(zip, "models/block/machine", "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"test:block/machine_tex\"}}");
+            // MC 26.3 client item definition pointing to a block model
+            entry(zip, "items/tank", "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"test:block/machine\"}}");
+            // Animated vertical strip texture (16x32)
+            zip.putNextEntry(new ZipEntry("assets/test/textures/block/machine_tex.png"));
+            var strip = new BufferedImage(16, 32, BufferedImage.TYPE_INT_ARGB);
+            for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) strip.setRGB(x, y, 0xff2288cc);
+            for (int y = 16; y < 32; y++) for (int x = 0; x < 16; x++) strip.setRGB(x, y, 0xffcc2222);
+            ImageIO.write(strip, "png", zip);
+            zip.closeEntry();
+        }
+
+        try (var cache = new ModAssetCache(cacheDir, paletteOut, mods)) {
+            assertTrue(cache.status().enabled());
+            assertTrue(cache.status().stale());
+
+            var first = cache.scan(0, false);
+            assertEquals(1, first.jarCount());
+            assertEquals(1, first.rescannedJars());
+            assertEquals(2, first.nameCount());
+            assertTrue(first.iconCount() >= 1);
+            assertEquals(1, first.colorCount());
+            assertFalse(cache.status().stale());
+            assertTrue(Files.isRegularFile(paletteOut));
+
+            // Cropped frame 0 icon should be 16x16 PNG
+            byte[] icon = cache.readIconPng("test:tank");
+            assertNotNull(icon);
+            var img = ImageIO.read(new ByteArrayInputStream(icon));
+            assertEquals(16, img.getWidth());
+            assertEquals(16, img.getHeight());
+            assertEquals(0xff2288cc, img.getRGB(0, 0));
+
+            // Warm scan skips unchanged JAR
+            var warm = cache.scan(0, false);
+            assertEquals(0, warm.rescannedJars());
+
+            // Custom catalog overlay and clear
+            var st1 = cache.importCustomCatalog("{\"names\":{\"minecraft:stone\":\"石头\"}}".getBytes(StandardCharsets.UTF_8));
+            assertEquals(1, st1.customNameCount());
+            assertTrue(new String(cache.readNamesJson(), StandardCharsets.UTF_8).contains("石头"));
+            var st2 = cache.clearCustomCatalog();
+            assertEquals(0, st2.customNameCount());
+            assertFalse(new String(cache.readNamesJson(), StandardCharsets.UTF_8).contains("minecraft:stone"));
+
+            // Bad icon ID rejected
+            assertThrows(IllegalArgumentException.class, () -> cache.readIconPng("../evil:path"));
+
+            // Removing mod marks stale and prunes old cache on rescan
+            Files.delete(modA);
+            assertTrue(cache.status().stale());
+            var afterRemove = cache.scan(0, false);
+            assertEquals(0, afterRemove.jarCount());
+            assertEquals(0, afterRemove.iconCount());
+        }
+    }
 }
