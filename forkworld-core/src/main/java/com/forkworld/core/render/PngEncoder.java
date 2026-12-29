@@ -35,19 +35,21 @@ public final class PngEncoder {
         ihdrOut.writeByte(0); // interlace
         writeChunk(out, "IHDR", ihdr.toByteArray());
 
-        // Raw scanlines with filter byte 0 per row
+        // PNG Sub uses independent byte differences, modulo 256.
         int stride = 1 + width * 3;
         byte[] raw = new byte[stride * height];
         for (int y = 0; y < height; y++) {
             int rowOff = y * stride;
-            raw[rowOff] = 0; // filter: None
+            raw[rowOff] = 1; // Sub
+            int left = 0;
             int pOff = y * width;
             for (int x = 0; x < width; x++) {
                 int rgb = rgbPixels[pOff + x];
                 int dOff = rowOff + 1 + x * 3;
-                raw[dOff] = (byte) ((rgb >>> 16) & 0xFF);
-                raw[dOff + 1] = (byte) ((rgb >>> 8) & 0xFF);
-                raw[dOff + 2] = (byte) (rgb & 0xFF);
+                raw[dOff] = (byte) ((rgb >>> 16) - (left >>> 16));
+                raw[dOff + 1] = (byte) ((rgb >>> 8) - (left >>> 8));
+                raw[dOff + 2] = (byte) (rgb - left);
+                left = rgb;
             }
         }
 

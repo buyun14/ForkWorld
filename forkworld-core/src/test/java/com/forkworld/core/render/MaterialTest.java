@@ -104,6 +104,21 @@ class MaterialTest {
         assertEquals(0, ChunkTopDownRenderer.heightBits(52));
     }
 
+    @Test void pngSubRoundTripAndAdjacentShading() throws Exception {
+        int[] colors = {0xff0000, 0x00ff00, 0x0000ff, 0x123456, 0xabcdef, 0x010203};
+        var png = PngEncoder.encodeRgb(3, 2, colors);
+        var image = ImageIO.read(new ByteArrayInputStream(png));
+        for (int i = 0; i < colors.length; i++) assertEquals(colors[i], image.getRGB(i % 3, i / 3) & 0xffffff);
+        var center = new ChunkTopDownRenderer.ChunkPixels(new int[256], new short[256]);
+        java.util.Arrays.fill(center.rgb256(), 0x808080);
+        var west = new ChunkTopDownRenderer.ChunkPixels(new int[256], new short[256]);
+        west.heights256()[15] = 4;
+        var shaded = ChunkTopDownRenderer.shade(center, null, west);
+        assertTrue(shaded.rgb256()[0] < 0x808080);
+        assertEquals(0x808080, shaded.rgb256()[1]);
+        assertEquals(0x808080, center.rgb256()[0]);
+    }
+
     @Test void compoundBlockNames() throws Exception {
         for (String key : new String[]{"id","Name",""}) {
             var buf = new ByteArrayOutputStream();

@@ -7,7 +7,7 @@ import java.util.List;
 
 /**
  * Fast, zero-dependency binary NBT parser tailored for Minecraft chunk rendering & inspection.
- * Extracts section block_states palettes/bit-packed arrays and Heightmaps.WORLD_SURFACE.
+ * Reads block and biome palettes, WORLD_SURFACE and OCEAN_FLOOR.
  */
 public final class MinimalNbtReader {
     private static final int TAG_END = 0;
@@ -32,7 +32,18 @@ public final class MinimalNbtReader {
         this.pos = 0;
     }
 
-    public record SectionData(int sectionY, List<String> palette, long[] states) {
+    public record SectionData(int sectionY, List<String> palette, long[] states, List<String> biomes, long[] biomeData) {
+        public String biome(int x, int y, int z) {
+            if (biomes.isEmpty()) return "";
+            if (biomes.size() == 1) return biomes.getFirst();
+            int bits = 32 - Integer.numberOfLeadingZeros(biomes.size() - 1);
+            int per = 64 / bits;
+            int i = ((y & 15) >> 2) * 16 + (z >> 2) * 4 + (x >> 2);
+            if (biomeData == null || i / per >= biomeData.length) return "";
+            int slot = (int) (biomeData[i / per] >>> (i % per * bits)) & ((1 << bits) - 1);
+            return slot < biomes.size() ? biomes.get(slot) : "";
+        }
+
         public String blockAt(int localX, int yInSection, int localZ) {
             if (palette.isEmpty()) {
                 return "minecraft:air";
@@ -63,25 +74,25 @@ public final class MinimalNbtReader {
             int minSectionY,
             long lastUpdate,
             int blockEntityCount,
-            long[] worldSurface,
+            long[] worldSurface, long[] oceanFloor,
             List<SectionData> sections
     ) {
     }
 
     public static ParsedChunk parseChunk(byte[] rawNbt) {
         if (rawNbt == null || rawNbt.length < 3) {
-            return new ParsedChunk(0, 0, -4, 0, 0, null, List.of());
+            return new ParsedChunk(0, 0, -4, 0, 0, null, null, List.of());
         }
         MinimalNbtReader r = new MinimalNbtReader(rawNbt);
         int rootType = r.readUnsignedByte();
         if (rootType != TAG_COMPOUND) {
-            return new ParsedChunk(0, 0, -4, 0, 0, null, List.of());
+            return new ParsedChunk(0, 0, -4, 0, 0, null, null, List.of());
         }
         r.skipString(); // root name
 
         int xPos = 0, zPos = 0, minY = -4, beCount = 0;
         long lastUpdate = 0;
-        long[] worldSurface = null;
+        long[][] heights = new long[2][];
         List<SectionData> sections = new ArrayList<>();
 
         while (r.pos < r.data.length) {
@@ -106,7 +117,7 @@ public final class MinimalNbtReader {
                 }
                 case "Heightmaps" -> {
                     if (tag == TAG_COMPOUND) {
-                        worldSurface = r.readHeightmaps();
+                        r.readHeightmaps(heights);
                     } else r.skip(tag);
                 }
                 case "sections" -> {
@@ -117,22 +128,22 @@ public final class MinimalNbtReader {
                 default -> r.skip(tag);
             }
         }
-        return new ParsedChunk(xPos, zPos, minY, lastUpdate, beCount, worldSurface, sections);
+        return new ParsedChunk(xPos, zPos, minY, lastUpdate, beCount, heights[0], heights[1], sections);
     }
 
-    private long[] readHeightmaps() {
-        long[] ws = null;
+    private void readHeightmaps(long[][] heights) {
         while (pos < data.length) {
             int tag = readUnsignedByte();
             if (tag == TAG_END) break;
             String name = readString();
             if ("WORLD_SURFACE".equals(name) && tag == TAG_LONG_ARRAY) {
-                ws = readLongArray();
+                heights[0] = readLongArray();
+            } else if ("OCEAN_FLOOR".equals(name) && tag == TAG_LONG_ARRAY) {
+                heights[1] = readLongArray();
             } else {
                 skip(tag);
             }
         }
-        return ws;
     }
 
     private List<SectionData> readSections() {
@@ -146,14 +157,15 @@ public final class MinimalNbtReader {
         for (int i = 0; i < count; i++) {
             int secY = 0;
             List<String> palette = Collections.emptyList();
-            long[] states = null;
+            long[] states = null, biomeData = null;
+            List<String> biomes = List.of();
             while (pos < data.length) {
                 int t = readUnsignedByte();
                 if (t == TAG_END) break;
                 String name = readString();
                 if ("Y".equals(name) && t == TAG_BYTE) {
                     secY = data[pos++]; // signed byte
-                } else if ("block_states".equals(name) && t == TAG_COMPOUND) {
+                } else if (("block_states".equals(name) || "biomes".equals(name)) && t == TAG_COMPOUND) {
                     List<String> p = Collections.emptyList();
                     long[] d = null;
                     while (pos < data.length) {
@@ -168,14 +180,19 @@ public final class MinimalNbtReader {
                             skip(bt);
                         }
                     }
-                    palette = p;
-                    states = d;
+                    if ("biomes".equals(name)) {
+                        biomes = p;
+                        biomeData = d;
+                    } else {
+                        palette = p;
+                        states = d;
+                    }
                 } else {
                     skip(t);
                 }
             }
             if (!palette.isEmpty()) {
-                out.add(new SectionData(secY, palette, states));
+                out.add(new SectionData(secY, palette, states, biomes, biomeData));
             }
         }
         return out;
