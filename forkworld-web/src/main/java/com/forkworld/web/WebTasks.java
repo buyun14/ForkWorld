@@ -35,6 +35,11 @@ public final class WebTasks {
         start("hot", null, "", false, work);
     }
 
+    /** Submit a named background task (e.g. "assets") visible in the Web Task Center. */
+    public void submitAction(String action, Work work) {
+        start(action, null, "", false, work);
+    }
+
     synchronized Task start(String action, WebServerBridge bridge, String message, boolean full, Work work) {
         if (active != null) throw new IllegalStateException("Another task is running");
         String id = UUID.randomUUID().toString();

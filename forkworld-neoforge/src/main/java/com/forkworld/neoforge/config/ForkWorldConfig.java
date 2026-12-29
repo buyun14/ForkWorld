@@ -43,6 +43,11 @@ public final class ForkWorldConfig {
     public static final ModConfigSpec.IntValue RETAIN_KEEP_DAILY;
     public static final ModConfigSpec.IntValue RETAIN_KEEP_WEEKLY;
 
+    // Mod assets (names, icons, terrain palette)
+    public static final ModConfigSpec.BooleanValue ASSETS_AUTO_SCAN_ON_MOD_CHANGE;
+    public static final ModConfigSpec.BooleanValue ASSETS_SCAN_ONLY_WHEN_IDLE;
+    public static final ModConfigSpec.IntValue ASSETS_SCAN_DELAY_MS;
+
     static {
         ModConfigSpec.Builder b = new ModConfigSpec.Builder();
 
@@ -140,6 +145,18 @@ public final class ForkWorldConfig {
         RETAIN_KEEP_WEEKLY = b
                 .comment("GFS retention: keep the newest snapshot for each of the last N distinct weeks.")
                 .defineInRange("keepWeekly", 4, 0, 104);
+        b.pop();
+
+        b.push("assets");
+        ASSETS_AUTO_SCAN_ON_MOD_CHANGE = b
+                .comment("Automatically run an incremental mod asset scan when mods/*.jar changes are detected on startup.")
+                .define("autoScanOnModChange", false);
+        ASSETS_SCAN_ONLY_WHEN_IDLE = b
+                .comment("When autoScanOnModChange is enabled, wait until no players are online before starting the scan.")
+                .define("scanOnlyWhenIdle", true);
+        ASSETS_SCAN_DELAY_MS = b
+                .comment("Throttle delay in milliseconds between batches during background mod asset scanning.")
+                .defineInRange("scanDelayMs", 15, 0, 1000);
         b.pop();
 
         ATLAS_AUTO_EXPORT = b.comment("Allow due Atlas rules to export trimmed copies after scheduled backups. Never edits live chunks.")

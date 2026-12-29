@@ -300,4 +300,108 @@ class ForkWorldWebServerTest {
             assertTrue(cat200.body().contains("宝石"));
         }
     }
+
+    @Test
+    void modAssetEndpointsScanHotReloadAndCustomUpload(@TempDir Path tmp) throws Exception {
+        Path mods = Files.createDirectories(tmp.resolve("mods"));
+        Path repoDb = tmp.resolve("forkworld/repo.db");
+        Files.createDirectories(repoDb.getParent());
+        Path modJar = mods.resolve("demo.jar");
+        try (var zip = new java.util.zip.ZipOutputStream(Files.newOutputStream(modJar))) {
+            zip.putNextEntry(new java.util.zip.ZipEntry("assets/demo/lang/zh_cn.json"));
+            zip.write("{\"item.demo.gem\":\"演示宝石\"}".getBytes(StandardCharsets.UTF_8));
+            zip.closeEntry();
+            zip.putNextEntry(new java.util.zip.ZipEntry("assets/demo/blockstates/ore.json"));
+            zip.write("{\"variants\":{\"\":{\"model\":\"demo:block/ore\"}}}".getBytes(StandardCharsets.UTF_8));
+            zip.closeEntry();
+            zip.putNextEntry(new java.util.zip.ZipEntry("assets/demo/models/block/ore.json"));
+            zip.write("{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/ore\"}}".getBytes(StandardCharsets.UTF_8));
+            zip.closeEntry();
+            zip.putNextEntry(new java.util.zip.ZipEntry("assets/demo/textures/block/ore.png"));
+            var img = new java.awt.image.BufferedImage(16, 16, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+            for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) img.setRGB(x, y, 0xff11aa55);
+            javax.imageio.ImageIO.write(img, "png", zip);
+            zip.closeEntry();
+        }
+
+        try (var repo = ForkWorldRepository.open(repoDb);
+             var cache = new com.forkworld.core.render.ModAssetCache(
+                     repoDb.getParent().resolve("asset-cache"),
+                     repoDb.resolveSibling(com.forkworld.core.render.MaterialScanner.FILE),
+                     mods);
+             var web = new ForkWorldWebServer(repo, null, tmp, "127.0.0.1", 0, "asset-tok");
+             var client = HttpClient.newHttpClient()) {
+            web.attachAssetCache(cache);
+            web.start();
+            String base = "http://127.0.0.1:" + web.actualPort();
+
+            var st0 = client.send(HttpRequest.newBuilder(URI.create(base + "/api/status"))
+                    .header("Authorization", "Bearer asset-tok").GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertTrue(st0.body().contains("\"stale\":true"));
+            assertTrue(st0.body().contains("\"materialColors\":0"));
+
+            // Trigger background assets scan via /api/tasks
+            var accept = client.send(HttpRequest.newBuilder(URI.create(base + "/api/tasks"))
+                    .header("Authorization", "Bearer asset-tok")
+                    .header("X-ForkWorld-Task", "1")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"action\":\"assets\"}"))
+                    .build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(202, accept.statusCode());
+            String id = com.google.gson.JsonParser.parseString(accept.body()).getAsJsonObject().get("id").getAsString();
+            String taskJson = "";
+            for (int i = 0; i < 60; i++) {
+                taskJson = client.send(HttpRequest.newBuilder(URI.create(base + "/api/tasks?id=" + id))
+                        .header("Authorization", "Bearer asset-tok").GET().build(),
+                        HttpResponse.BodyHandlers.ofString()).body();
+                if (taskJson.contains("success") || taskJson.contains("failed")) break;
+                Thread.sleep(25);
+            }
+            assertTrue(taskJson.contains("success"), taskJson);
+
+            // Hot-reloaded palette & stale cleared
+            var st1 = client.send(HttpRequest.newBuilder(URI.create(base + "/api/status"))
+                    .header("Authorization", "Bearer asset-tok").GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertTrue(st1.body().contains("\"stale\":false"));
+            assertTrue(st1.body().contains("\"materialColors\":1"));
+
+            // Names & on-demand PNG icon
+            var names = client.send(HttpRequest.newBuilder(URI.create(base + "/api/assets/names"))
+                    .header("Authorization", "Bearer asset-tok").GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, names.statusCode());
+            assertTrue(names.body().contains("演示宝石"));
+
+            var icon = client.send(HttpRequest.newBuilder(URI.create(base + "/api/assets/icon?id=demo:ore&v=abc"))
+                    .header("Authorization", "Bearer asset-tok").GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, icon.statusCode());
+            assertEquals("image/png", icon.headers().firstValue("Content-Type").orElse(""));
+            assertTrue(icon.headers().firstValue("Cache-Control").orElse("").contains("immutable"));
+            assertEquals((byte) 0x89, icon.body()[0]);
+
+            var badIcon = client.send(HttpRequest.newBuilder(URI.create(base + "/api/assets/icon?id=bad"))
+                    .header("Authorization", "Bearer asset-tok").GET().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(400, badIcon.statusCode());
+
+            // Upload custom catalog & clear
+            var noHeader = client.send(HttpRequest.newBuilder(URI.create(base + "/api/assets/upload"))
+                    .header("Authorization", "Bearer asset-tok")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"names\":{\"minecraft:dirt\":\"泥土\"}}"))
+                    .build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(400, noHeader.statusCode());
+
+            var uploaded = client.send(HttpRequest.newBuilder(URI.create(base + "/api/assets/upload"))
+                    .header("Authorization", "Bearer asset-tok")
+                    .header("X-ForkWorld-Assets", "1")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"names\":{\"minecraft:dirt\":\"泥土\"}}"))
+                    .build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, uploaded.statusCode());
+            assertTrue(uploaded.body().contains("\"customNameCount\":1"));
+
+            var cleared = client.send(HttpRequest.newBuilder(URI.create(base + "/api/assets/custom"))
+                    .header("Authorization", "Bearer asset-tok")
+                    .header("X-ForkWorld-Assets", "1")
+                    .DELETE().build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(200, cleared.statusCode());
+            assertTrue(cleared.body().contains("\"customNameCount\":0"));
+        }
+    }
 }

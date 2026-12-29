@@ -14,6 +14,7 @@ import com.forkworld.core.model.TagInfo;
 import com.forkworld.core.model.VerifyReport;
 import com.forkworld.core.render.ChunkTopDownRenderer;
 import com.forkworld.core.render.MaterialScanner;
+import com.forkworld.core.render.ModAssetCache;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
@@ -76,9 +77,10 @@ public final class ForkWorldWebServer implements AutoCloseable {
     private final String bindHost;
     private final int requestedPort;
     private final String token;
-    private Map<String, Integer> colors = Map.of();
+    private volatile Map<String, Integer> colors = Map.of();
     private volatile Path serverCatalog;
     private volatile CachedNames cachedUsernames;
+    private volatile ModAssetCache assetCache;
     private HttpServer server;
 
     public ForkWorldWebServer(ForkWorldRepository repository, WebServerBridge bridge,
@@ -108,6 +110,23 @@ public final class ForkWorldWebServer implements AutoCloseable {
         byte[] bytes = new byte[16];
         new SecureRandom().nextBytes(bytes);
         return HexFormat.of().formatHex(bytes);
+    }
+
+    public void attachAssetCache(ModAssetCache cache) {
+        this.assetCache = cache;
+    }
+
+    public synchronized void reloadAssets() {
+        Path palette = repository.dbPath().resolveSibling(MaterialScanner.FILE);
+        if (Files.isRegularFile(palette)) {
+            try {
+                colors = MaterialScanner.read(palette).colors();
+                LOGGER.info("Reloaded {} precomputed block colors", colors.size());
+            } catch (IOException e) {
+                LOGGER.warn("Keeping previous block colors: {}", e.getMessage());
+            }
+        }
+        responses.clear();
     }
 
     public synchronized void start() throws IOException {
@@ -268,6 +287,19 @@ public final class ForkWorldWebServer implements AutoCloseable {
                     var result = action.equals("restore") ? bridge.executeChunkRestore(token) : bridge.executeChunkReset(token);
                     if (!result.ok()) throw new IOException(result.message());
                     responses.clear();
+                    return result;
+                };
+            }
+            case "assets" -> {
+                ModAssetCache cache = this.assetCache;
+                if (cache == null || !cache.isEnabled()) {
+                    throw new IllegalArgumentException("未配置 mods 目录，无法扫描模组资源");
+                }
+                boolean force = body.has("force") && body.get("force").getAsBoolean();
+                int delay = bridge == null ? 15 : bridge.assetsScanDelayMs();
+                yield () -> {
+                    var result = cache.scan(delay, force);
+                    reloadAssets();
                     return result;
                 };
             }
@@ -447,6 +479,68 @@ public final class ForkWorldWebServer implements AutoCloseable {
                 }
             }
         }
+        if ("GET".equals(method) && path.equals("/api/assets/names")) {
+            ModAssetCache cache = this.assetCache;
+            if (cache == null) {
+                sendJsonBytes(ex, "{\"revision\":\"\",\"names\":{},\"dimensions\":{},\"entities\":{},\"components\":{},\"iconIds\":[]}"
+                        .getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+            ex.getResponseHeaders().set("Cache-Control", "private, max-age=60");
+            sendJsonBytes(ex, cache.readNamesJson());
+            return;
+        }
+
+        if ("GET".equals(method) && path.equals("/api/assets/icon")) {
+            ModAssetCache cache = this.assetCache;
+            if (cache == null) {
+                sendJson(ex, 404, Map.of("error", "Asset cache not configured"));
+                return;
+            }
+            String id = requireParam(q, "id");
+            byte[] png = cache.readIconPng(id);
+            if (png == null) {
+                sendJson(ex, 404, Map.of("error", "Icon not found"));
+                return;
+            }
+            String rev = q.get("v");
+            ex.getResponseHeaders().set("Cache-Control",
+                    rev != null && !rev.isBlank() ? "private, max-age=31536000, immutable" : "private, max-age=300");
+            sendBytes(ex, 200, "image/png", png);
+            return;
+        }
+
+        if ("POST".equals(method) && path.equals("/api/assets/upload")) {
+            if (!"1".equals(ex.getRequestHeaders().getFirst("X-ForkWorld-Assets"))) {
+                throw new IllegalArgumentException("Missing asset request header");
+            }
+            ModAssetCache cache = this.assetCache;
+            if (cache == null) {
+                sendJson(ex, 409, Map.of("error", "Asset cache not configured"));
+                return;
+            }
+            byte[] raw = ex.getRequestBody().readNBytes((32 << 20) + 1);
+            if (raw.length > (32 << 20)) {
+                sendJson(ex, 413, Map.of("error", "上传文件超过 32 MiB 上限"));
+                return;
+            }
+            sendJson(ex, 200, cache.importCustomCatalog(raw));
+            return;
+        }
+
+        if ("DELETE".equals(method) && path.equals("/api/assets/custom")) {
+            if (!"1".equals(ex.getRequestHeaders().getFirst("X-ForkWorld-Assets"))) {
+                throw new IllegalArgumentException("Missing asset request header");
+            }
+            ModAssetCache cache = this.assetCache;
+            if (cache == null) {
+                sendJson(ex, 409, Map.of("error", "Asset cache not configured"));
+                return;
+            }
+            sendJson(ex, 200, cache.clearCustomCatalog());
+            return;
+        }
+
         if ("GET".equals(method) && path.equals("/api/catalog")) {
             Path catalog = serverCatalog;
             if (catalog == null || !Files.isRegularFile(catalog)) {
@@ -470,6 +564,10 @@ public final class ForkWorldWebServer implements AutoCloseable {
             out.put("stats", stats);
             out.put("materialColors", colors.size());
             out.put("hasServerCatalog", serverCatalog != null && Files.isRegularFile(serverCatalog));
+            out.put("autoScanOnModChange", bridge != null && bridge.assetsAutoScanEnabled());
+            ModAssetCache cache = this.assetCache;
+            out.put("assets", cache != null ? cache.status()
+                    : new ModAssetCache.Status(false, false, "", 0L, 0, 0, 0, 0, 0, 0, colors.size(), 0, 0));
             out.put("webPerformance", Map.of("requests", requests.sum(),
                     "elapsedMillis", elapsed.sum() / 1_000_000, "cache", responses.stats()));
             out.put("compressionPercent", Math.round(stats.compressionRatio() * 1000.0) / 10.0);

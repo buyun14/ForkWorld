@@ -73,6 +73,8 @@ public final class OnlineBackupCoordinator {
     private HotChunkService hotChunkService;
     private ForkWorldWebServer webServer;
     private PlayerRecovery playerRecovery;
+    private com.forkworld.core.render.ModAssetCache assetCache;
+    private volatile boolean assetScanDue;
     private long tickCounter = 0;
     private ExitBackup exits = new ExitBackup();
     private volatile boolean empty, stopping, maintenanceDue, gcDue;
@@ -119,6 +121,23 @@ public final class OnlineBackupCoordinator {
             } catch (IOException | RuntimeException e) {
                 LOGGER.warn("Player recovery skipped: {}", e.getMessage());
             }
+            this.assetCache = new com.forkworld.core.render.ModAssetCache(
+                    repoPath.getParent().resolve("asset-cache"),
+                    repoPath.resolveSibling(com.forkworld.core.render.MaterialScanner.FILE),
+                    serverRoot.resolve("mods"));
+            var assetStatus = this.assetCache.status();
+            if (assetStatus.enabled() && assetStatus.stale()) {
+                if (ForkWorldConfig.ASSETS_AUTO_SCAN_ON_MOD_CHANGE.get()) {
+                    if (ForkWorldConfig.ASSETS_SCAN_ONLY_WHEN_IDLE.get()) {
+                        assetScanDue = true;
+                        LOGGER.info("ForkWorld mod assets changed; auto-scan queued for when server is idle.");
+                    } else {
+                        triggerAssetScan(server, false, msg -> LOGGER.info("{}", msg.getString()));
+                    }
+                } else {
+                    LOGGER.info("ForkWorld mod assets changed; run '/forkworld assets scan' or trigger from Web UI to refresh.");
+                }
+            }
             if (ForkWorldConfig.WEB_ENABLED.get()) {
                 startWebServer();
             }
@@ -145,6 +164,9 @@ public final class OnlineBackupCoordinator {
             }
             @Override public String maintenanceState() { return maintenanceState; }
             @Override public int branchCap() { return ForkWorldConfig.MAX_SNAPSHOTS_PER_BRANCH.get(); }
+            @Override public boolean assetsAutoScanEnabled() { return ForkWorldConfig.ASSETS_AUTO_SCAN_ON_MOD_CHANGE.get(); }
+            @Override public int assetsScanDelayMs() { return ForkWorldConfig.ASSETS_SCAN_DELAY_MS.get(); }
+            @Override public boolean assetsScanOnlyWhenIdle() { return ForkWorldConfig.ASSETS_SCAN_ONLY_WHEN_IDLE.get(); }
             @Override public EnvironmentManifest currentEnvironment() { return environment; }
             @Override public Map<String,String> onlinePlayers() { return playerNames; }
 
@@ -217,9 +239,39 @@ public final class OnlineBackupCoordinator {
                 tok, webTasks
         );
         webServer.enablePlayerRecovery(playerRecovery);
+        webServer.attachAssetCache(assetCache);
         webServer.configureCache(ForkWorldConfig.WEB_CACHE_MIB.get());
         webServer.start();
         return webServer.accessUrl();
+    }
+
+    public com.forkworld.core.render.ModAssetCache assetCache() {
+        return assetCache;
+    }
+
+    public void triggerAssetScan(MinecraftServer srv, boolean forceFull, Consumer<Component> feedback) {
+        var cache = this.assetCache;
+        if (cache == null || !cache.isEnabled()) {
+            feedback.accept(Component.literal("[ForkWorld] Mod asset scanning unavailable (no mods directory)."));
+            return;
+        }
+        int delay = ForkWorldConfig.ASSETS_SCAN_DELAY_MS.get();
+        try {
+            webTasks.submitAction("assets", () -> {
+                var res = cache.scan(delay, forceFull);
+                var web = this.webServer;
+                if (web != null) web.reloadAssets();
+                String summary = String.format(
+                        "[ForkWorld] 模组资源扫描完成 (%d ms): 扫描 %d/%d 个 JAR，名称 %d，图标 %d，地形色 %d",
+                        res.durationMillis(), res.rescannedJars(), res.jarCount(),
+                        res.nameCount(), res.iconCount(), res.colorCount());
+                if (srv != null) srv.execute(() -> feedback.accept(Component.literal(summary)));
+                return res;
+            });
+            feedback.accept(Component.literal("[ForkWorld] 已提交模组资源" + (forceFull ? "全量" : "增量") + "扫描任务…"));
+        } catch (IllegalStateException busyErr) {
+            feedback.accept(Component.literal("[ForkWorld] 当前已有后台任务运行中，请稍后再试。"));
+        }
     }
 
     public synchronized void stopWebServer() {
@@ -294,6 +346,10 @@ public final class OnlineBackupCoordinator {
             }
             repository = null;
         }
+        if (assetCache != null) {
+            assetCache.close();
+            assetCache = null;
+        }
         server = null;
     }
 
@@ -322,6 +378,10 @@ public final class OnlineBackupCoordinator {
             });
         }
         empty = srv.getPlayerCount() == 0;
+        if (assetScanDue && empty && !busy.get()) {
+            assetScanDue = false;
+            triggerAssetScan(srv, false, msg -> LOGGER.info("{}", msg.getString()));
+        }
         if (exits.pending() && handleExit(srv)) return;
         if (!ForkWorldConfig.AUTO_BACKUP_ENABLED.get() || repository == null || busy.get()) {
             return;

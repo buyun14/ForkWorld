@@ -371,12 +371,19 @@ public final class ForkWorldCli {
         String host = args.option("host", "127.0.0.1");
         int port = Integer.parseInt(args.option("port", "8765"));
         String token = args.option("token", null);
+        String modsOpt = args.option("mods", null);
+        Path repoParent = repo.toAbsolutePath().normalize().getParent();
         try (ForkWorldRepository r = ForkWorldRepository.open(repo);
-             ForkWorldWebServer web = new ForkWorldWebServer(r, null, repo.toAbsolutePath().getParent().resolve("exports"),
+             com.forkworld.core.render.ModAssetCache assetCache = new com.forkworld.core.render.ModAssetCache(
+                     repoParent.resolve("asset-cache"),
+                     repo.resolveSibling(com.forkworld.core.render.MaterialScanner.FILE),
+                     modsOpt == null ? null : Path.of(modsOpt));
+             ForkWorldWebServer web = new ForkWorldWebServer(r, null, repoParent.resolve("exports"),
                      host, port, token)) {
             String playerWorld = args.option("player-world", null);
             if (playerWorld != null)
                 web.enablePlayerRecovery(new com.forkworld.web.PlayerRecovery(repo, Path.of(playerWorld), null));
+            web.attachAssetCache(assetCache);
             web.start();
             System.out.println("ForkWorld Web UI running at: " + web.accessUrl());
             System.out.println("Press Ctrl+C to stop.");
@@ -405,7 +412,7 @@ public final class ForkWorldCli {
                   stats   --repo <db>
                   items   --mods <jar-or-directory> [--out item-catalog.json] [--delay-ms 30]
                   palette --mods <jar-or-directory> [--out terrain-palette.json] [--delay-ms 20]
-                  web     --repo <db> [--host 127.0.0.1] [--port 8765] [--token <secret>] [--player-world <stopped-world>]
+                  web     --repo <db> [--host 127.0.0.1] [--port 8765] [--token <secret>] [--player-world <stopped-world>] [--mods <dir>]
                 """);
     }
 

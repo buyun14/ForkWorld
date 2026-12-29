@@ -373,6 +373,23 @@ public final class ForkWorldCommand {
                         .then(Commands.argument("ref", StringArgumentType.word())
                                 .executes(ctx -> runVerify(ctx.getSource(), coord, StringArgumentType.getString(ctx, "ref")))))
 
+                .then(Commands.literal("assets")
+                        .executes(ctx -> showAssetsStatus(ctx.getSource(), coord))
+                        .then(Commands.literal("status")
+                                .executes(ctx -> showAssetsStatus(ctx.getSource(), coord)))
+                        .then(Commands.literal("scan")
+                                .executes(ctx -> {
+                                    coord.triggerAssetScan(ctx.getSource().getServer(), false,
+                                            msg -> ctx.getSource().sendSuccess(() -> msg, true));
+                                    return 1;
+                                })
+                                .then(Commands.literal("full")
+                                        .executes(ctx -> {
+                                            coord.triggerAssetScan(ctx.getSource().getServer(), true,
+                                                    msg -> ctx.getSource().sendSuccess(() -> msg, true));
+                                            return 1;
+                                        }))))
+
                 .then(Commands.literal("gc")
                         .executes(ctx -> {
                             CommandSourceStack src = ctx.getSource();
@@ -528,6 +545,26 @@ public final class ForkWorldCommand {
             }
             return Component.literal(sb.toString());
         });
+        return 1;
+    }
+
+    private static int showAssetsStatus(CommandSourceStack src, OnlineBackupCoordinator coord) {
+        var cache = coord.assetCache();
+        if (cache == null) {
+            src.sendSuccess(() -> Component.literal("[ForkWorld] Mod asset cache not initialized."), false);
+            return 0;
+        }
+        var st = cache.status();
+        MutableComponent out = Component.literal(String.format(
+                "[ForkWorld] Assets: enabled=%s stale=%s jars=%d names=%d dims=%d entities=%d icons=%d colors=%d custom=%d/%d ",
+                st.enabled(), st.stale(), st.jarCount(), st.nameCount(), st.dimensionCount(),
+                st.entityCount(), st.iconCount(), st.colorCount(), st.customNameCount(), st.customIconCount()
+        )).withStyle(st.stale() ? ChatFormatting.YELLOW : ChatFormatting.GREEN);
+        if (st.enabled()) {
+            out.append(ChatUi.button("立即扫描", ChatFormatting.AQUA, "/forkworld assets scan",
+                    "后台增量扫描 mods/*.jar（未变动模组自动跳过）"));
+        }
+        src.sendSuccess(() -> out, false);
         return 1;
     }
 

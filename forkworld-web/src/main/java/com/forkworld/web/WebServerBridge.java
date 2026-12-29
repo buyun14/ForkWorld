@@ -15,6 +15,9 @@ public interface WebServerBridge {
     }
     default String maintenanceState() { return ""; }
     default int branchCap() { return 0; }
+    default boolean assetsAutoScanEnabled() { return false; }
+    default int assetsScanDelayMs() { return 15; }
+    default boolean assetsScanOnlyWhenIdle() { return true; }
 
     record HotOpPreview(
             String token,
