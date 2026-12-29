@@ -1,6 +1,6 @@
 import { $, state, syncHash } from '../state.js';
 import { api, authHeaders, clearInspectionCache, download, post, readInspection } from '../api.js';
-import { itemIcons, names, resourceLabel, updateIcon, updateLabel } from '../catalog.js';
+import { iconSrc, names, resourceLabel, updateIcon, updateLabel } from '../catalog.js';
 import { showConfirmModal, toast } from '../ui.js';
 import { esc, fmtTime, humanBytes, slotLayout } from '../utils.js';
 
@@ -144,11 +144,12 @@ function createSlotButton(slot, item, oldItem, both, keyName, detailEl, formRef)
       .filter(Boolean)
       .join(' ')
       .toLowerCase();
-    const icon = itemIcons.get(active.id);
-    if (icon) {
+    const src = iconSrc(active.id);
+    if (src) {
       const img = document.createElement('img');
-      img.src = 'data:image/png;base64,' + icon;
+      img.src = src;
       img.alt = '';
+      img.loading = 'lazy';
       btn.append(img);
     } else {
       const abbr = document.createElement('span');

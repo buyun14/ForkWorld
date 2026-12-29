@@ -9,6 +9,7 @@ export const state = {
   pendingOps: [],
   webPerformance: null,
   hasServerCatalog: false,
+  assets: null,
   branches: [],
   tags: [],
   snapshots: [],

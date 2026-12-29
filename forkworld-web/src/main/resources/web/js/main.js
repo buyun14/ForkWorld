@@ -1,6 +1,13 @@
 import { $, buildShareHash, initTheme, parseInitialHash, state, syncHash } from './state.js';
 import { api, clearInspectionCache, login, markCookieConfirmed, post, setAuthHandler } from './api.js';
-import { initCatalogUi, loadServerCatalogIfNeeded, setCatalogRefreshCallback } from './catalog.js';
+import {
+  initCatalogUi,
+  loadServerAssets,
+  loadServerCatalogIfNeeded,
+  setAssetScanCallback,
+  setCatalogRefreshCallback,
+  updateServerAssetUi,
+} from './catalog.js';
 import {
   fail,
   initDrawer,
@@ -39,6 +46,7 @@ import { esc, fmtTime } from './utils.js';
 
 let refreshEpoch = 0;
 let closeDrawer = () => {};
+let staleDismissed = false;
 
 function controls() {
   document.querySelectorAll('.job').forEach((el) => (el.disabled = isBusy()));
@@ -109,6 +117,18 @@ async function refreshAll() {
     state.pendingOps = st.pendingOps || [];
     state.webPerformance = st.webPerformance || null;
     state.hasServerCatalog = !!st.hasServerCatalog;
+    state.assets = st.assets || null;
+    updateServerAssetUi(state.assets);
+    const staleBar = $('assetStaleBar');
+    if (staleBar) {
+      staleBar.hidden = staleDismissed || !(state.assets?.enabled && state.assets?.stale);
+      const textEl = $('assetStaleText');
+      if (textEl && state.assets?.stale) {
+        textEl.textContent = state.assets.scannedAtMillis
+          ? '检测到模组变动，可增量更新中文名称、物品图标与地形色板。'
+          : '尚未扫描服务端模组资源，点击即可提取中文名称、物品图标与地形色板。';
+      }
+    }
     $('policyToggle').hidden = !state.online;
     $('modeBadge').textContent = state.online ? '在线服务端' : '离线仓库';
     $('modeBadge').classList.toggle('online', state.online);
@@ -127,6 +147,7 @@ async function refreshAll() {
     selectors();
     setupInspection();
     if (state.page === 'map') requestMap();
+    loadServerAssets();
     loadServerCatalogIfNeeded();
   } catch (e) {
     if (e.status !== 401) {
@@ -300,6 +321,22 @@ function boot() {
     controls,
     onRefresh: refreshAll,
     onAnalysis: applyAnalysis,
+    onAssetsUpdated: () => {
+      state.tileImages.clear();
+      staleDismissed = false;
+      loadServerAssets(true);
+      draw();
+    },
+  });
+  setAssetScanCallback((force) => {
+    submit('assets', { force: !!force }).catch(fail);
+  });
+  $('btnStaleScan')?.addEventListener('click', () => {
+    submit('assets', { force: false }).catch(fail);
+  });
+  $('btnDismissStale')?.addEventListener('click', () => {
+    staleDismissed = true;
+    $('assetStaleBar').hidden = true;
   });
   setHomeHooks({
     locateOp: ({ dim, cx, cz }) => locateOnMap({ dim, cx, cz }),

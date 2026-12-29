@@ -17,6 +17,7 @@ export const labels = {
   compare: 'Atlas 分析',
   restore: '恢复区块',
   reset: '重置区块',
+  assets: '扫描模组资源',
 };
 
 const BACKUP_STEPS = [
@@ -64,6 +65,9 @@ export function resultText(t) {
   if (r.deletedBlobs != null) return '回收 ' + humanBytes(r.reclaimedStoredBytes);
   if (r.changes != null) {
     return dimensionLabel(r.dimension) + ' · #' + r.from + ' → #' + r.to + ' · ' + r.changes + ' 条变化';
+  }
+  if (r.jarCount != null && r.nameCount != null) {
+    return `扫描 ${r.rescannedJars}/${r.jarCount} 个 JAR · 名称 ${r.nameCount} · 图标 ${r.iconCount} · 地形色 ${r.colorCount}`;
   }
   return r.message || '完成';
 }
@@ -146,7 +150,10 @@ export async function poll() {
       renderTasks();
       for (const t of finished) {
         toast((labels[t.action] || t.action) + (t.error ? '失败' : '成功') + ' · ' + resultText(t), 6000);
-        if (t.result?.snapshotId || t.action === 'gc' || ['reset', 'restore', 'hot'].includes(t.action)) {
+        if (t.action === 'assets' && !t.error) {
+          hooks.onAssetsUpdated?.();
+          hooks.onRefresh();
+        } else if (t.result?.snapshotId || t.action === 'gc' || ['reset', 'restore', 'hot'].includes(t.action)) {
           hooks.onRefresh();
         }
         if (t.action === 'compare' && !t.error) hooks.onAnalysis(t).catch(fail);

@@ -4,6 +4,12 @@
 
 ### Added
 
+- Web 面板支持一键增量扫描服务端 `mods/*.jar` 提取中文/英文名称、模型级物品图标与地形色板（按 JAR 指纹缓存，扫完热重载地形色板与图标，支持 `/forkworld assets status|scan [full]` 及离线 `web --mods <dir>`）。图标改为按需单图 PNG 接口（`Cache-Control: immutable`），启动时仅轻量检测模组变动并在顶部提示。
+- 新增 `[assets]` 配置：`autoScanOnModChange`（默认 `false`）、`scanOnlyWhenIdle`（默认 `true`）、`scanDelayMs`（默认 `15`）。支持在 Web 上传/清除服务端共享的补充图鉴（如原版资源）。
+- Web 面板支持浅色/暗色/跟随系统三态主题、窄屏侧边抽屉、`POST /api/auth` 令牌登录、可选服务端托管 `items-catalog.json` 及只读 `usercache.json` 缓存名识别。
+- 概览页接入实时状态条、待执行停服队列（`pendingOps`）地图定位、Web 缓存性能统计、多指标趋势图及 GFS 保留预演；快照页新增标签删除、搜索筛选、分页、GFS 预演徽章与 DAG 分支泳道图。
+- 玩家页新增 MC 网格/表格视图切换与槽位双向恢复选择，支持一键在地图定位及叠加历史轨迹；地图新增地形差异叠加开关、显式平移/框选与缩放控件、区块/Region 网格、自定义拖拽 Swipe 手柄、单区块历史快捷对比及文件级 Diff 清单。
+
 - 概览页可查看并调整在线服的定时、离线备份、自动维护和分层保留策略，提交前展示差异与缩短保留范围的风险。
 
 - Web 玩家数据页支持搜索 UUID 或当前在线名，查看快照中的维度、位置、生命值、等级和乘坐实体，对比背包与末影箱槽位，下载单人原始 `.dat`。

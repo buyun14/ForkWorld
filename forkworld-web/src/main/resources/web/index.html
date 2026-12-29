@@ -37,21 +37,41 @@
         <button id="btnShareLink" type="button" title="复制当前视角链接" data-icon="link" hidden>分享</button>
         <button id="themeToggle" type="button" title="切换主题" data-icon="theme">自动</button>
         <details id="nameSettings">
-          <summary>中文名称</summary>
+          <summary>名称与材质</summary>
           <article>
-            <b>名称与图标</b>
-            <p>已内置常用中文名。导入模组的 zh_cn.json 或 ForkWorld 图鉴可补充名称。文件只在浏览器中读取，名称与图标自动保存在本机 IndexedDB。</p>
+            <b>服务端模组资源</b>
+            <p id="serverAssetInfo" class="muted">正在读取…</p>
+            <div class="row wrapRow">
+              <button type="button" id="btnScanAssets" class="primary job" hidden>扫描模组资源</button>
+              <button type="button" id="btnScanAssetsFull" class="job" hidden>全量重扫</button>
+            </div>
+            <div class="row wrapRow">
+              <button type="button" id="btnUploadServerCatalog">上传补充图鉴</button>
+              <input type="file" id="serverCatalogInput" accept=".json" hidden />
+              <button type="button" id="btnClearServerCustom" hidden>清除补充</button>
+            </div>
+            <hr class="menuDivider" />
+            <b>浏览器本地导入</b>
+            <p>已内置常用中文名。亦可仅在当前浏览器导入 zh_cn.json 或图鉴（IndexedDB 持久化）。</p>
             <label><input id="rememberNames" type="checkbox" /> 在本机记住名称与图标</label>
             <p id="catalogCount" aria-live="polite"></p>
-            <button id="loadCatalog" class="primary">导入语言包或图鉴</button>
-            <input type="file" id="catalog" accept=".json" multiple hidden />
-            <button id="clearNames">清除导入</button>
+            <div class="row wrapRow">
+              <button id="loadCatalog">导入本地文件</button>
+              <input type="file" id="catalog" accept=".json" multiple hidden />
+              <button id="clearNames">清除本地</button>
+            </div>
           </article>
         </details>
         <button id="btnRefresh" title="刷新数据" data-icon="refresh">刷新</button>
         <button id="btnBackup" class="primary job" hidden>＋ 创建快照</button>
       </header>
       <div id="error" role="alert" hidden></div>
+      <div id="assetStaleBar" class="assetStaleBar" hidden>
+        <span id="assetStaleText">检测到模组变动，可增量更新中文名称、物品图标与地形色板。</span>
+        <span class="grow"></span>
+        <button type="button" id="btnStaleScan" class="primary job">立即扫描</button>
+        <button type="button" id="btnDismissStale">忽略</button>
+      </div>
       <section id="home">
         <h1>仓库概览 <button id="policyToggle" hidden aria-expanded="false" aria-controls="backupPolicy">备份策略</button></h1>
         <div id="liveBar" class="liveBar" hidden></div>
