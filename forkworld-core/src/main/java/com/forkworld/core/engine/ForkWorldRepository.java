@@ -116,6 +116,7 @@ public final class ForkWorldRepository implements AutoCloseable {
     }
 
     private void resetViews() {
+        views.values().forEach(this::discardView);
         views.clear();
         viewBytes = 0;
     }
@@ -142,13 +143,17 @@ public final class ForkWorldRepository implements AutoCloseable {
         }
     }
 
+    private void discardView(View view) {
+        viewBytes -= view.value() instanceof MapSnapshot map ? map.release() : view.bytes();
+    }
+
     private <T> T retainView(Object key, T value, long bytes) {
         if (bytes > viewBudget) return value;
         View old = views.remove(key);
-        if (old != null) viewBytes -= old.bytes();
-        while (viewBytes + bytes > viewBudget) viewBytes -= views.pollFirstEntry().getValue().bytes();
+        if (old != null) discardView(old);
         views.put(key, new View(value, bytes));
-        viewBytes += bytes;
+        viewBytes += value instanceof MapSnapshot map ? map.retain() : bytes;
+        while (viewBytes > viewBudget) discardView(views.pollFirstEntry().getValue());
         return value;
     }
 
@@ -160,12 +165,91 @@ public final class ForkWorldRepository implements AutoCloseable {
         return retainView(id, state, 512L + slots * 208L + state.chunks.size() * 512L + state.files.size() * 384L);
     }
 
-    @SuppressWarnings("unchecked")
-    private Map<ByteArrayKey, Integer> viewSizes() throws IOException {
-        Object existing = cachedView("sizes");
-        if (existing != null) return (Map<ByteArrayKey, Integer>) existing;
-        var sizes = loadAllBlobRawSizes();
-        return retainView("sizes", sizes, 128L + sizes.size() * 144L);
+    private record MapView(long id) {}
+
+    private MapSnapshot mapView(long id) throws IOException {
+        var conn = db.connection();
+        var chain = new ArrayList<Long>();
+        MapSnapshot base = null;
+        try (var query = conn.prepareStatement(
+                "SELECT parent_id,is_checkpoint FROM snapshots WHERE id=? AND status='COMMITTED'")) {
+            for (long cursor = id; cursor != 0;) {
+                base = (MapSnapshot) cachedView(new MapView(cursor));
+                if (base != null) break;
+                chain.add(cursor);
+                query.setLong(1, cursor);
+                try (var row = query.executeQuery()) {
+                    if (!row.next()) throw new IOException("Incomplete map snapshot chain");
+                    long parent = row.getBoolean(2) ? 0 : row.getLong(1);
+                    if (parent >= cursor) throw new IOException("Invalid map snapshot parent");
+                    cursor = parent;
+                }
+            }
+            if (chain.isEmpty()) return base;
+            var result = new MapSnapshot(base);
+            for (long snapshot : chain.reversed()) {
+                // The timeline normally opens the latest pair. Keep its parent if the budget allows.
+                if (snapshot == id && chain.size() > 1 && viewBudget > 0) {
+                    long bytes = result.bytes();
+                    if (bytes <= viewBudget / 2) {
+                        base = retainView(new MapView(chain.get(1)), result, bytes);
+                        result = new MapSnapshot(base);
+                    }
+                }
+                result.apply(conn, snapshot, base);
+            }
+            return retainView(new MapView(id), result, result.bytes());
+        } catch (SQLException e) {
+            throw new IOException("Cannot resolve map snapshot #" + id, e);
+        }
+    }
+
+    private record IndexedMap(MapSnapshot map, BlobSizeIndex sizes) {}
+
+    // A map request needs every size. The overview needs totals only, so stop retaining
+    // keys at half the budget and leave room for the snapshot itself.
+    private IndexedMap indexedMap(long id, boolean overview) throws IOException {
+        var sizes = (BlobSizeIndex) cachedView("sizes");
+        if (sizes != null) return new IndexedMap(mapView(id), sizes);
+        if (overview && viewBudget < (16L << 20)) return new IndexedMap(mapView(id), null);
+
+        MapSnapshot map;
+        if (viewBudget > 0 && cachedView(new MapView(id)) == null) {
+            long version = externalVersion;
+            String url = "jdbc:sqlite:" + dbPath().toUri().toASCIIString() + "?mode=ro";
+            long limit = overview ? viewBudget / 2 : Long.MAX_VALUE;
+            // The worker owns a separate read-only connection and never takes the repository
+            // monitor. Close it before returning, even if loading the snapshot fails.
+            try (var worker = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+                var task = worker.submit(() -> {
+                    try (var reader = java.sql.DriverManager.getConnection(url)) {
+                        return new BlobSizeIndex(reader, limit);
+                    }
+                });
+                map = mapView(id);
+                try {
+                    sizes = task.get();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted building map index", interrupted);
+                } catch (java.util.concurrent.ExecutionException unavailable) {
+                    // The secondary connection is optional. Retry on the main connection below.
+                }
+            }
+            cachedView(new MapView(id)); // invalidate both projections on external commits
+            if (version != externalVersion) sizes = null;
+        } else {
+            map = mapView(id);
+        }
+        if (sizes == null && !overview) {
+            try {
+                sizes = new BlobSizeIndex(db.connection(), Long.MAX_VALUE);
+            } catch (SQLException e) {
+                throw new IOException("Cannot read map object sizes", e);
+            }
+        }
+        if (sizes != null && sizes.complete()) retainView("sizes", sizes, sizes.bytes());
+        return new IndexedMap(map, sizes);
     }
 
     private final AtlasPolicies policies;
@@ -1026,26 +1110,32 @@ public final class ForkWorldRepository implements AutoCloseable {
         try (Statement st = db.connection().createStatement()) {
             long snapCount = queryLong(st, "SELECT COUNT(*) FROM snapshots WHERE status='COMMITTED'");
             long branchCount = queryLong(st, "SELECT COUNT(*) FROM branches");
-            long uniqueBlobs = 0, rawBytes = 0, storedBytes = 0;
-            try (ResultSet rs = st.executeQuery("SELECT COUNT(*), COALESCE(SUM(raw_size),0), COALESCE(SUM(stored_size),0) FROM blobs")) {
-                if (rs.next()) {
+            Map<String, Long> dimChunks = new TreeMap<>();
+            long latest = queryLong(st, "SELECT COALESCE(MAX(id),0) FROM snapshots WHERE status='COMMITTED'");
+            long version = externalVersion;
+            BlobSizeIndex sizes = null;
+            if (latest != 0) {
+                var index = indexedMap(latest, true);
+                index.map().countAll(dimChunks);
+                sizes = index.sizes();
+            }
+            boolean stable = viewBudget == 0 || queryLong(st, "PRAGMA data_version") == version;
+            long uniqueBlobs, rawBytes, storedBytes;
+            if (stable && sizes != null) {
+                uniqueBlobs = sizes.count();
+                rawBytes = sizes.rawBytes();
+                storedBytes = sizes.storedBytes();
+            } else {
+                try (ResultSet rs = st.executeQuery("SELECT COUNT(*), COALESCE(SUM(raw_size),0), COALESCE(SUM(stored_size),0) FROM blobs")) {
+                    rs.next();
                     uniqueBlobs = rs.getLong(1);
                     rawBytes = rs.getLong(2);
                     storedBytes = rs.getLong(3);
                 }
             }
-            Map<String, Long> dimChunks = new TreeMap<>();
-            try (ResultSet rs = st.executeQuery("SELECT id FROM snapshots WHERE status='COMMITTED' ORDER BY id DESC LIMIT 1")) {
-                if (rs.next()) {
-                    SnapshotState latest = viewState(rs.getLong(1));
-                    for (Map.Entry<String, Map<Integer, ChunkRef>> e : latest.chunks.entrySet()) {
-                        String dim = WorldLayoutScanner.extractDimensionLabel(e.getKey());
-                        dimChunks.merge(dim, (long) e.getValue().size(), Long::sum);
-                    }
-                }
-            }
-            return retainView("stats", new RepositoryStats(snapCount, branchCount, uniqueBlobs, rawBytes, storedBytes,
-                    db.dbFileBytes(), db.walFileBytes(), Collections.unmodifiableMap(dimChunks)), 256L + 256L * dimChunks.size());
+            var stats = new RepositoryStats(snapCount, branchCount, uniqueBlobs, rawBytes, storedBytes,
+                    db.dbFileBytes(), db.walFileBytes(), Collections.unmodifiableMap(dimChunks));
+            return stable ? retainView("stats", stats, 256L + 256L * dimChunks.size()) : stats;
         } catch (SQLException e) {
             throw new IOException("Failed to compute repository stats", e);
         }
@@ -1228,60 +1318,19 @@ public final class ForkWorldRepository implements AutoCloseable {
     // ==================== Chunk Inspection, Diff & Extraction APIs ====================
 
     public synchronized List<DimensionInfo> listDimensions(String snapshotRef) throws IOException {
-        SnapshotInfo info = resolveSnapshotInfo(snapshotRef);
-        SnapshotState state = viewState(info.id());
-        Map<ByteArrayKey, Integer> rawSizes = viewSizes();
-
-        Map<String, long[]> agg = new TreeMap<>(); // [count, rawBytes, minX, maxX, minZ, maxZ]
-        for (Map.Entry<String, Map<Integer, ChunkRef>> re : state.chunks.entrySet()) {
-            String regionPath = re.getKey();
-            if (!"region".equals(WorldLayoutScanner.extractRegionType(regionPath))) {
-                continue;
-            }
-            String dim = WorldLayoutScanner.extractDimensionLabel(regionPath);
-            AnvilRegionReader.RegionCoords rc = AnvilRegionReader.parseRegionCoords(Path.of(regionPath));
-            long[] a = agg.computeIfAbsent(dim, k -> new long[]{0, 0, Long.MAX_VALUE, Long.MIN_VALUE, Long.MAX_VALUE, Long.MIN_VALUE});
-            for (Map.Entry<Integer, ChunkRef> ce : re.getValue().entrySet()) {
-                int slot = ce.getKey();
-                int cx = rc.chunkX(slot);
-                int cz = rc.chunkZ(slot);
-                a[0]++;
-                a[1] += rawSizes.getOrDefault(ce.getValue().hash(), 0);
-                if (cx < a[2]) a[2] = cx;
-                if (cx > a[3]) a[3] = cx;
-                if (cz < a[4]) a[4] = cz;
-                if (cz > a[5]) a[5] = cz;
-            }
+        long id = resolveSnapshotInfo(snapshotRef).id();
+        var map = (MapSnapshot) cachedView(new MapView(id));
+        if (map != null) {
+            var hit = map.cachedDimensions();
+            if (hit != null) return hit;
         }
-        List<DimensionInfo> out = new ArrayList<>();
-        for (Map.Entry<String, long[]> e : agg.entrySet()) {
-            long[] a = e.getValue();
-            out.add(new DimensionInfo(e.getKey(), a[0], a[1], (int) a[2], (int) a[3], (int) a[4], (int) a[5]));
-        }
-        return out;
+        var index = indexedMap(id, false);
+        return index.map().dimensions(index.sizes());
     }
 
     public synchronized List<ChunkSummary> listRegionChunks(String snapshotRef, String dimension) throws IOException {
-        SnapshotInfo info = resolveSnapshotInfo(snapshotRef);
-        SnapshotState state = viewState(info.id());
-        Map<ByteArrayKey, Integer> rawSizes = viewSizes();
-
-        List<ChunkSummary> out = new ArrayList<>();
-        for (Map.Entry<String, Map<Integer, ChunkRef>> re : state.chunks.entrySet()) {
-            String regionPath = re.getKey();
-            if (!dimension.equals(WorldLayoutScanner.extractDimensionLabel(regionPath))
-                    || !"region".equals(WorldLayoutScanner.extractRegionType(regionPath))) {
-                continue;
-            }
-            AnvilRegionReader.RegionCoords rc = AnvilRegionReader.parseRegionCoords(Path.of(regionPath));
-            for (Map.Entry<Integer, ChunkRef> ce : re.getValue().entrySet()) {
-                ChunkRef cr = ce.getValue();
-                int cx = rc.chunkX(ce.getKey());
-                int cz = rc.chunkZ(ce.getKey());
-                out.add(new ChunkSummary(cx, cz, rawSizes.getOrDefault(cr.hash(), 0), cr.timestamp(), cr.hash().toString()));
-            }
-        }
-        return out;
+        var index = indexedMap(resolveSnapshotInfo(snapshotRef).id(), false);
+        return index.map().chunks(dimension, index.sizes());
     }
 
     private record TileRegion(long snapshotId, String dimension, int rx, int rz) {}
@@ -1377,55 +1426,9 @@ public final class ForkWorldRepository implements AutoCloseable {
     }
 
     public synchronized List<ChunkDiffEntry> diffDimensionChunks(String refA, String refB, String dimension) throws IOException {
-        SnapshotInfo infoA = resolveSnapshotInfo(refA);
-        SnapshotInfo infoB = resolveSnapshotInfo(refB);
-        SnapshotState stateA = viewState(infoA.id());
-        SnapshotState stateB = viewState(infoB.id());
-        Map<ByteArrayKey, Integer> rawSizes = viewSizes();
-
-        Set<String> regions = new HashSet<>();
-        for (String r : stateA.chunks.keySet()) {
-            if (dimension.equals(WorldLayoutScanner.extractDimensionLabel(r))
-                    && "region".equals(WorldLayoutScanner.extractRegionType(r))) {
-                regions.add(r);
-            }
-        }
-        for (String r : stateB.chunks.keySet()) {
-            if (dimension.equals(WorldLayoutScanner.extractDimensionLabel(r))
-                    && "region".equals(WorldLayoutScanner.extractRegionType(r))) {
-                regions.add(r);
-            }
-        }
-
-        List<ChunkDiffEntry> out = new ArrayList<>();
-        for (String regionPath : regions) {
-            AnvilRegionReader.RegionCoords rc = AnvilRegionReader.parseRegionCoords(Path.of(regionPath));
-            Map<Integer, ChunkRef> mA = stateA.chunks.getOrDefault(regionPath, Collections.emptyMap());
-            Map<Integer, ChunkRef> mB = stateB.chunks.getOrDefault(regionPath, Collections.emptyMap());
-            Set<Integer> slots = new HashSet<>(mA.keySet());
-            slots.addAll(mB.keySet());
-            for (int slot : slots) {
-                ChunkRef a = mA.get(slot);
-                ChunkRef b = mB.get(slot);
-                int cx = rc.chunkX(slot);
-                int cz = rc.chunkZ(slot);
-                if (a == null && b != null) {
-                    out.add(new ChunkDiffEntry(cx, cz, ChunkDiffEntry.DiffStatus.ADDED,
-                            0, rawSizes.getOrDefault(b.hash(), 0), 0, b.timestamp()));
-                } else if (a != null && b == null) {
-                    out.add(new ChunkDiffEntry(cx, cz, ChunkDiffEntry.DiffStatus.DELETED,
-                            rawSizes.getOrDefault(a.hash(), 0), 0, a.timestamp(), 0));
-                } else if (a != null && b != null) {
-                    ChunkDiffEntry.DiffStatus st = a.hash().equals(b.hash())
-                            ? ChunkDiffEntry.DiffStatus.UNCHANGED
-                            : ChunkDiffEntry.DiffStatus.MODIFIED;
-                    out.add(new ChunkDiffEntry(cx, cz, st,
-                            rawSizes.getOrDefault(a.hash(), 0), rawSizes.getOrDefault(b.hash(), 0),
-                            a.timestamp(), b.timestamp()));
-                }
-            }
-        }
-        return out;
+        long idA = resolveSnapshotInfo(refA).id(), idB = resolveSnapshotInfo(refB).id();
+        var a = indexedMap(idA, false);
+        return a.map().diff(idB == idA ? a.map() : mapView(idB), dimension, a.sizes());
     }
 
     public synchronized List<ChunkHistoryEntry> getChunkHistory(String dimension, int chunkX, int chunkZ, int limit)
@@ -2025,18 +2028,22 @@ public final class ForkWorldRepository implements AutoCloseable {
         // Switch to the sequential path before many random B-tree lookups overwhelm a HDD.
         private static final int MAX_PROBES = 128;
         private final Map<ByteArrayKey,Integer> touched = new HashMap<>();
+        private final BlobSizeIndex cached;
         private Map<ByteArrayKey,Integer> index;
         private int probes;
 
-        @SuppressWarnings("unchecked")
         BackupSizes(boolean incremental) throws IOException {
-            index = (Map<ByteArrayKey,Integer>) cachedView("sizes");
-            if (!incremental && index == null) index = loadAllBlobRawSizes();
+            cached = (BlobSizeIndex) cachedView("sizes");
+            if (!incremental && cached == null) index = loadAllBlobRawSizes();
         }
 
         private Integer lookup(ByteArrayKey hash) throws SQLException, IOException {
             var size = touched.get(hash);
             if (size != null) return size;
+            if (cached != null) {
+                int raw = cached.getOrDefault(hash.bytes(), 0, -1);
+                return raw < 0 ? null : raw;
+            }
             if (index == null && probes >= MAX_PROBES) index = loadAllBlobRawSizes();
             if (index != null) return index.get(hash);
             probes++;
