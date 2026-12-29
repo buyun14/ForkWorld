@@ -202,7 +202,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
         server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         server.createContext("/", this::handleRequest);
         server.start();
-        LOGGER.info("ForkWorld Web UI listening at http://{}:{}/?token={}", bindHost, actualPort(), token);
+        LOGGER.info("ForkWorld Web UI listening at http://{}:{}/", bindHost, actualPort());
     }
 
     public synchronized boolean isRunning() {
