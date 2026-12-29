@@ -121,27 +121,60 @@ public final class SnapshotInspector {
     /** Adjacent snapshots often share a file. Skip the blob entirely for repeated trail points. */
     public PlayerFile playerUnlessUnchanged(long id, String uuid, String previous) throws IOException {
         if (!PLAYER.matcher(uuid + ".dat").matches()) throw new IllegalArgumentException("无效的玩家 UUID");
-        record FileBlob(ByteArrayKey hash, int rawSize, int codec, byte[] payload) {}
         var blob = read(c -> {
             var found = list(c, id, uuid);
             if (found.isEmpty()) throw new IllegalArgumentException("此快照中没有该玩家");
-            var hash = HexFormat.of().parseHex(found.getFirst().hash);
             if (found.getFirst().hash.equalsIgnoreCase(previous)) return null;
-            try (var s = c.prepareStatement("""
-                    SELECT raw_size,codec,data FROM blobs WHERE hash=? AND raw_size BETWEEN 1 AND ?
-                    AND length(data)<=?
+            return fileBlob(c, HexFormat.of().parseHex(found.getFirst().hash));
+        });
+        return blob == null ? new PlayerFile(previous, null) : new PlayerFile(blob.hash().toHex(), blob.decode());
+    }
+
+    /** Resolve shared storage independently of the player hash. Never fall back to live world files. */
+    public byte[] backpackStorage(long snapshot) throws IOException {
+        FileBlob blob = read(c -> {
+            try (var query = c.prepareStatement("""
+                    SELECT s.parent_id,s.is_checkpoint,f.deleted,f.blob_hash
+                    FROM snapshots s LEFT JOIN file_deltas f ON f.snapshot_id=s.id AND f.rel_path=?
+                    WHERE s.id=? AND s.status='COMMITTED'
                     """)) {
-                s.setBytes(1, hash);
-                s.setInt(2, MAX_FILE);
-                s.setInt(3, MAX_FILE);
-                try (var r = s.executeQuery()) {
-                    if (!r.next()) throw new IOException("玩家文件缺失或超过 8 MiB");
-                    return new FileBlob(new ByteArrayKey(hash), r.getInt(1), r.getInt(2), r.getBytes(3));
+                query.setString(1, "dimensions/minecraft/overworld/data/sophisticatedbackpacks/backpack_storage.dat");
+                long id = snapshot;
+                for (int depth = 0; depth < 256; depth++) {
+                    query.setLong(2, id);
+                    try (var row = query.executeQuery()) {
+                        if (!row.next()) throw new IOException("背包快照链不完整");
+                        if (row.getBoolean(3)) return null;
+                        byte[] hash = row.getBytes(4);
+                        if (hash != null) return fileBlob(c, hash);
+                        id = row.getLong(1);
+                        if (row.getBoolean(2) || id == 0) return null;
+                    }
                 }
+                throw new IOException("背包快照链过长");
             }
         });
-        if (blob == null) return new PlayerFile(previous, null);
-        return new PlayerFile(blob.hash().toHex(),
-                SqliteBlobStore.decodeAndVerify(blob.hash(), blob.rawSize(), blob.codec(), blob.payload()));
+        return blob == null ? null : blob.decode();
+    }
+
+    private record FileBlob(ByteArrayKey hash, int rawSize, int codec, byte[] payload) {
+        byte[] decode() throws IOException {
+            return SqliteBlobStore.decodeAndVerify(hash, rawSize, codec, payload);
+        }
+    }
+
+    private static FileBlob fileBlob(Connection c, byte[] hash) throws SQLException, IOException {
+        try (var s = c.prepareStatement("""
+                SELECT raw_size,codec,data FROM blobs WHERE hash=? AND raw_size BETWEEN 1 AND ?
+                AND length(data)<=?
+                """)) {
+            s.setBytes(1, hash);
+            s.setInt(2, MAX_FILE);
+            s.setInt(3, MAX_FILE);
+            try (var r = s.executeQuery()) {
+                if (!r.next()) throw new IOException("玩家文件缺失或超过 8 MiB");
+                return new FileBlob(new ByteArrayKey(hash), r.getInt(1), r.getInt(2), r.getBytes(3));
+            }
+        }
     }
 }

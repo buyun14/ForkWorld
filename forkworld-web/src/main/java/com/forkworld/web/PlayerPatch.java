@@ -115,6 +115,10 @@ final class PlayerPatch {
             changes.add((key.equals("Inventory") ? "背包 " : "末影箱 ") + slot + "　" +
                     (a == null ? "空" : a.label()) + " → " + (b == null ? "清空" : b.label()));
             if (b != null) {
+                if (PlayerPreview.worn(now.values).stream().anyMatch(i -> b.value.get("id").equals(i.get("id"))))
+                    changes.add("⚠ 当前装备或饰品栏已有同 ID 物品，请核对是否已转移");
+                if (b.value.containsKey("storageId"))
+                    changes.add("⚠ 仅恢复背包物品及存储引用，不回滚独立背包内容，可能与已有背包共享存储");
                 for (String container : List.of("Inventory", "EnderItems")) {
                     if (!(now.values.get(container) instanceof List<?> entries)) continue;
                     var matches = entries.stream().map(entry -> (Map<?,?>) entry)

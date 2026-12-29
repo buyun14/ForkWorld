@@ -498,7 +498,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
                 if (download) {
                     ex.getResponseHeaders().set("Content-Disposition", "attachment; filename=" + uuid + ".dat");
                     result = file;
-                } else result = jsonBytes(PlayerPreview.parse(file));
+                } else result = jsonBytes(PlayerPreview.profile(file, reader, Long.parseLong(ref)));
             } else {
                 result = jsonBytes(Map.of("players", reader.players(Long.parseLong(ref)),
                         "recovery", recovery == null ? Map.of("mode", "disabled") : recovery.status(),
