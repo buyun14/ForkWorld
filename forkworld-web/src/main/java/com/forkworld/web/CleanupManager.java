@@ -119,7 +119,7 @@ public final class CleanupManager {
     private String run(Plan plan, RegionCleanup.Guard guard, Consumer<String> log, boolean release) throws IOException {
         Result result;
         try {
-            result = engine.apply(plan,guard,step -> {
+            result = engine.apply(online ? engine.afterClose(plan) : plan,guard,step -> {
                 phase = step;
                 log.accept(step);
             },release);

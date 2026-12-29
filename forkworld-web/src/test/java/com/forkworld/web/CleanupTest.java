@@ -172,6 +172,23 @@ class CleanupTest {
         }
     }
 
+    @Test void acceptOnlyCompleteRecordAndZeroPaddingAtStop() throws Exception {
+        byte[] raw = Files.readAllBytes(file);
+        int end = 12288 + 4 + ByteBuffer.wrap(raw).getInt(12288);
+        Files.write(file, Arrays.copyOf(raw, end - 1));
+        assertThrows(IOException.class, () -> engine.preview(area));
+        Files.write(file, Arrays.copyOf(raw, end));
+        var plan = engine.preview(area);
+        raw[end] = 1;
+        Files.write(file, raw);
+        assertThrows(IOException.class, () -> engine.afterClose(plan));
+        raw[end] = 0;
+        Files.write(file, raw);
+        assertThrows(IOException.class, () -> engine.apply(plan, s -> {}, s -> {}));
+        engine.apply(engine.afterClose(plan), s -> {}, s -> {});
+        assertEquals(Set.of(1), AnvilRegionReader.readChunks(file,null).chunks().keySet());
+    }
+
     @Test void queueSurvivesPanelCloseAndUsesClosedWorld() throws Exception {
         CleanupManager manager;
         try (var repo=ForkWorldRepository.open(tmp.resolve("repo.db"))) {

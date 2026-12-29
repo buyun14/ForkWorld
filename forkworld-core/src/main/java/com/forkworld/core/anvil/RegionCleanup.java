@@ -28,7 +28,7 @@ public final class RegionCleanup {
         }
         boolean includes(int x, int z) { return x >= x1 && x <= x2 && z >= z1 && z <= z2; }
     }
-    public record Entry(String relative, long size, long modified, String header, long compacted) {}
+    public record Entry(String relative, long size, long modified, String header, long compacted, String tail) {}
     public record Plan(Selection selection, List<Entry> files, int terrain, int entities, int poi,
                        long originalBytes, long retainedBytes, int removedFiles) {
         public long saved() { return originalBytes - retainedBytes; }
@@ -87,9 +87,7 @@ public final class RegionCleanup {
     }
 
     private static List<Sector> sectors(Path file, byte[] header, long size) throws IOException {
-        // Old ForkWorld exports may end immediately after an external five-byte stub.
-        if (size < 8192 || (size % 4096 != 0 && (size % 4096 != 5 || !stub(file,(int)(size/4096)))))
-            throw new IOException("区域文件长度异常");
+        if (size < 8192) throw new IOException("区域文件长度异常");
         var list = new ArrayList<Sector>();
         for (int i = 0; i < 1024; i++) {
             int loc = AnvilRegionReader.getLocation(header, i);
@@ -104,7 +102,47 @@ public final class RegionCleanup {
             if (s.offset < end) throw new IOException("区域扇区重叠");
             end = s.offset + s.count;
         }
+        // Minecraft may defer sector padding until RegionFile.close(). Require a complete
+        // final record, never accept a cut payload or an unexplained partial sector.
+        if (size % 4096 != 0) {
+            if (list.isEmpty() || end != (size + 4095) / 4096) throw new IOException("区域尾部异常");
+            long start = 4096L * list.getLast().offset;
+            try (var in = FileChannel.open(file, READ)) {
+                var prefix = ByteBuffer.allocate(5);
+                in.position(start);
+                while (prefix.hasRemaining()) if (in.read(prefix) < 0) throw new EOFException();
+                int length = prefix.getInt(0);
+                if (length < 1 || start + 4 + length != size || (length == 1 && (prefix.get(4) & 128) == 0))
+                    throw new IOException("末区块长度异常");
+            }
+        }
         return list;
+    }
+
+    private static String tailHash(Path file, long size) throws IOException {
+        var sector = ByteBuffer.allocate(4096);
+        long start = (size - 1) & ~4095L;
+        sector.limit((int)(size - start));
+        try (var in = FileChannel.open(file, READ)) {
+            in.position(start);
+            while (sector.hasRemaining()) if (in.read(sector) < 0) throw new EOFException();
+        }
+        return SqliteBlobStore.sha256(sector.array()).toHex();
+    }
+
+    /** Only a queued server stop can account for zero padding appended by Minecraft. */
+    public Plan afterClose(Plan before) throws IOException {
+        Plan after = preview(before.selection);
+        if (before.files.size() != after.files.size()) throw new IOException("停服时区域文件列表变化");
+        for (int i = 0; i < before.files.size(); i++) {
+            Entry a = before.files.get(i), b = after.files.get(i);
+            if (a.equals(b)) continue;
+            if (a.tail.isEmpty() || !a.relative.equals(b.relative) || !a.header.equals(b.header)
+                    || b.size != ((a.size + 4095) & ~4095L)
+                    || !a.tail.equals(tailHash(world.resolve(b.relative), b.size)))
+                throw new IOException("停服时区域发生变化，请重新确认");
+        }
+        return after;
     }
 
     public Plan preview(Selection area) throws IOException {
@@ -140,7 +178,8 @@ public final class RegionCleanup {
                     if (removed == 0 && !full) continue;
                     counts[layer] += removed;
                     entries.add(new Entry(world.relativize(file).toString(), attr.size(), attr.lastModifiedTime().toMillis(),
-                            SqliteBlobStore.sha256(header).toHex(), keep == 8192 ? 0 : keep));
+                            SqliteBlobStore.sha256(header).toHex(), keep == 8192 ? 0 : keep,
+                            attr.size() % 4096 == 0 ? "" : tailHash(file, attr.size())));
                 }
             }
             // Only match sidecars for selected one-sector stubs. Bound directory enumeration.
@@ -170,7 +209,7 @@ public final class RegionCleanup {
                     safe(path);
                     var attr = Files.readAttributes(path, BasicFileAttributes.class);
                     if (!attr.isRegularFile()) throw new IOException("外部区块类型异常");
-                    entries.add(new Entry(world.relativize(path).toString(), attr.size(), attr.lastModifiedTime().toMillis(), "", 0));
+                    entries.add(new Entry(world.relativize(path).toString(), attr.size(), attr.lastModifiedTime().toMillis(), "", 0, ""));
                 }
             }
         }
@@ -210,7 +249,7 @@ public final class RegionCleanup {
                 in.position(4096L * sector.offset);
                 while (buffer.hasRemaining()) {
                     if (in.read(buffer) >= 0) continue;
-                    if (buffer.position()!=5 || buffer.getInt(0)!=1 || (buffer.get(4)&128)==0)
+                    if (buffer.position() < 5 || buffer.getInt(0) != buffer.position() - 4)
                         throw new EOFException();
                     while (buffer.hasRemaining()) buffer.put((byte)0);
                 }
