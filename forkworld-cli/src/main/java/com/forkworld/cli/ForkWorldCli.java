@@ -383,6 +383,9 @@ public final class ForkWorldCli {
             String playerWorld = args.option("player-world", null);
             if (playerWorld != null)
                 web.enablePlayerRecovery(new com.forkworld.web.PlayerRecovery(repo, Path.of(playerWorld), null));
+            web.configureTileConcurrency(Integer.parseInt(args.option("tile-concurrency", "2")));
+            web.configureTerrain(Integer.parseInt(args.option("terrain-disk-mib", "512")),
+                    false, true, true, () -> false);
             web.attachAssetCache(assetCache);
             String cleanupWorld = args.option("cleanup-world", null);
             if (cleanupWorld != null) {
@@ -419,6 +422,7 @@ public final class ForkWorldCli {
                   items   --mods <jar-or-directory> [--out item-catalog.json] [--delay-ms 30]
                   palette --mods <jar-or-directory> [--out terrain-palette.json] [--delay-ms 20]
                   web     --repo <db> [--host 127.0.0.1] [--port 8765] [--token <secret>] [--player-world <stopped-world>] [--mods <dir>]
+                          [--terrain-disk-mib 512] [--tile-concurrency 2]
                           [--cleanup-world <stopped-world> [--cleanup-backups <directory>]]
                 """);
     }

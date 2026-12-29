@@ -27,7 +27,9 @@ public final class ForkWorldConfig {
     // Web UI
     public static final ModConfigSpec.BooleanValue WEB_ENABLED;
     public static final ModConfigSpec.ConfigValue<String> WEB_BIND_HOST;
-    public static final ModConfigSpec.IntValue WEB_CACHE_MIB;
+    public static final ModConfigSpec.IntValue WEB_CACHE_MIB, WEB_TILE_CONCURRENCY;
+    public static final ModConfigSpec.IntValue WEB_TERRAIN_DISK_MIB, WEB_TERRAIN_PAUSE_MSPT;
+    public static final ModConfigSpec.BooleanValue WEB_TERRAIN_WARMUP, WEB_BIOME_TINT, WEB_WATER_DEPTH;
     public static final ModConfigSpec.IntValue WEB_PORT;
     public static final ModConfigSpec.ConfigValue<String> WEB_TOKEN;
 
@@ -112,8 +114,20 @@ public final class ForkWorldConfig {
                 .comment("Bind address for the Web UI. Defaults to 127.0.0.1 for safety; set 0.0.0.0 behind a firewall/proxy if needed.")
                 .define("webBindHost", "127.0.0.1");
         WEB_CACHE_MIB = b.comment("Estimated Web cache budget in MiB, 0 disables retention. Applies on restart.",
-                        "7/8 snapshot indexes, 1/8 map JSON and PNG payloads. Excludes temporary request allocations.")
+                        "7/8 snapshot indexes, 1/16 map JSON and PNG payloads, 1/16 terrain surfaces. Excludes temporary request allocations.")
                 .defineInRange("webCacheMiB", 384, 0, 4096);
+        WEB_TILE_CONCURRENCY = b.comment("Concurrent terrain renders. Raise only with spare CPU and memory. Applies on restart.")
+                .defineInRange("webTileConcurrency", 2, 1, 8);
+        WEB_TERRAIN_DISK_MIB = b.comment("Disposable terrain cache beside the repository, in MiB. 0 disables disk caching.")
+                .defineInRange("terrainDiskMiB", 512, 0, 16384);
+        WEB_TERRAIN_PAUSE_MSPT = b.comment("Pause background terrain generation at this average tick duration in ms. 0 disables this check.")
+                .defineInRange("terrainPauseMspt", 45, 0, 1000);
+        WEB_TERRAIN_WARMUP = b.comment("Precompute changed terrain after backup while idle. Requires disk cache.")
+                .define("terrainWarmup", true);
+        WEB_BIOME_TINT = b.comment("Approximate water and vegetation colors using known biomes.")
+                .define("terrainBiomeTint", true);
+        WEB_WATER_DEPTH = b.comment("Shade water by depth and blend shallow water with the bed.")
+                .define("terrainWaterDepth", true);
         WEB_PORT = b
                 .comment("TCP port for the embedded Web UI.")
                 .defineInRange("webPort", 8765, 1024, 65535);

@@ -261,6 +261,9 @@ public final class OnlineBackupCoordinator {
         webServer.enableCleanup(cleanup);
         webServer.enablePlayerRecovery(playerRecovery);
         webServer.attachAssetCache(assetCache);
+        webServer.configureTileConcurrency(ForkWorldConfig.WEB_TILE_CONCURRENCY.get());
+        webServer.configureTerrain(ForkWorldConfig.WEB_TERRAIN_DISK_MIB.get(), ForkWorldConfig.WEB_TERRAIN_WARMUP.get(),
+                ForkWorldConfig.WEB_BIOME_TINT.get(), ForkWorldConfig.WEB_WATER_DEPTH.get(), () -> busy.get() || terrainOverBudget);
         webServer.configureCache(ForkWorldConfig.WEB_CACHE_MIB.get());
         webServer.start();
         return webServer.accessUrl();
@@ -398,6 +401,7 @@ public final class OnlineBackupCoordinator {
 
     private volatile Map<String,String> playerNames = Map.of();
     private long atlasTicks;
+    private volatile boolean terrainOverBudget;
     private final AtomicBoolean flushing = new AtomicBoolean();
 
     public void markBuild(ServerLevel level, net.minecraft.core.BlockPos pos, boolean placed) {
@@ -406,6 +410,10 @@ public final class OnlineBackupCoordinator {
     }
 
     public void onServerTick(MinecraftServer srv) {
+        if (webServer != null && atlasTicks % 20 == 0) {
+            int threshold = ForkWorldConfig.WEB_TERRAIN_PAUSE_MSPT.get();
+            terrainOverBudget = threshold > 0 && srv.getAverageTickTimeNanos() >= threshold * 1_000_000L;
+        }
         if (webServer != null && atlasTicks % 100 == 0) {
             var names = new HashMap<String,String>();
             for (var player : srv.getPlayerList().getPlayers())
@@ -670,6 +678,7 @@ public final class OnlineBackupCoordinator {
                         // A committed backup must never be reported as failed or requeue its dirty
                         // epoch just because post-commit maintenance failed.
                         try {
+                            if (panel != null) panel.warmTerrain(res.snapshotId());
                             if ("scheduled".equals(reason) && ForkWorldConfig.ATLAS_AUTO_EXPORT.get()) {
                                 try { repository.policies().runDue(System.currentTimeMillis(), res.snapshotId(), exportDir); }
                                 catch (Exception e) { LOGGER.warn("Atlas export failed",e); }
