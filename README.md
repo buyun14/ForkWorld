@@ -10,7 +10,7 @@ ForkWorld 将 Minecraft 世界视为可版本化的空间数据库：基于 **SQ
 
 - **0.5.0 · [真实地形与快照对比](WORKSPACE.md#真实地形预览)** 五级缩放、Y 高度切片、双版本卷帘对比和独立变更图层。地表按内容跨快照复用，服务重启后仍可读取磁盘缓存。
 
-- **0.5.0 · [玩家数据与模组环境](WORKSPACE.md)** 查看玩家位置轨迹、对比物品组件、选择性恢复背包和末影箱槽位、经验及位置，核对快照和运行环境的模组版本。
+- **0.6.0 · [玩家数据与模组环境](WORKSPACE.md)** 查看玩家位置轨迹、装备、Curios 饰品和精妙背包内容，对比物品组件、选择性恢复背包和末影箱槽位、经验及位置，核对快照和运行环境的模组版本。
 
 - **0.4.1 · [增量备份与保留策略](CHANGELOG.md)** 清理历史快照时保留有效扫描缓存。自动回收默认复用 SQLite 空闲页，设置 `backup.compactAfterAutoPrune = true` 可恢复自动增量收缩。
 
@@ -95,15 +95,15 @@ ForkWorld 将 Minecraft 世界视为可版本化的空间数据库：基于 **SQ
 
 ```bash
 # 离线备份
-java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.5.0-all.jar \
+java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.6.0-all.jar \
   backup --world /path/to/world --repo /path/to/repository.db --branch main --message "cold-backup"
 
 # 离线恢复
-java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.5.0-all.jar \
+java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.6.0-all.jar \
   restore --repo /path/to/repository.db 1 --out /path/to/restored-world
 
 # 离线打开 Web 可视化地图
-java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.5.0-all.jar \
+java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.6.0-all.jar \
   web --repo /path/to/repository.db --host 127.0.0.1 --port 8765
 ```
 

@@ -1,4 +1,4 @@
-# ForkWorld 0.5.0 桌面工作区
+# ForkWorld 0.6.0 桌面工作区
 
 适用于 Minecraft 26.3、NeoForge 26.3.0.119、Java 25。安装时只把模组 JAR 放入 mods。CLI 单独使用，色板仍由离线工具生成，见 [色板指南](PALETTE.md)。无需迁移已有快照或添加任务表。
 
@@ -6,7 +6,16 @@
 
 选择最近 100 份快照中的目标，可选另一份作为基准。在线名称来自正在运行的服务器，仅辅助识别 UUID。离线玩家按 UUID 查找。位置和背包均取自快照，无法反映客户端显示异常或快照之后的操作。
 
-点击玩家才读取原档。列表中的“文件变化”表示整个文件的字节变化。详情按槽位比较物品 NBT，物品 ID 和数量相同但组件或编码不同也会标记。乘坐实体来自玩家文件的 RootVehicle，无法用于搜索停在其他区块的载具。模组专属背包、独立实体及外置附件不在预览范围内。
+点击玩家才读取原档。列表中的“文件变化”表示整个文件的字节变化。详情按槽位比较物品 NBT，物品 ID 和数量相同但组件或编码不同也会标记。乘坐实体来自玩家文件的 RootVehicle，无法用于搜索停在其他区块的载具。独立实体不在预览范围内。
+
+### 装备、饰品和精妙背包
+
+在「随身物品」切换装备、饰品、物品栏、精妙背包、末影箱。分类数字为目标快照占用的槽位数（含升级槽）。搜索会同时匹配两个快照。「可能移动」只提示两边各出现一组且数量一致的同 ID 物品，无法证明是同一件。
+
+- 支持 26.3 的独立装备、旧版装备槽和 Curios 17 功能槽及已穿戴的外观物品。其他 NeoForge 附件仅显示名称。
+- 按物品的 `sophisticatedcore:storage_uuid` 读取同一快照的 `dimensions/minecraft/overworld/data/sophisticatedbackpacks/backpack_storage.dat`。检查物品栏、末影箱、装备及 Curios 中直接持有的背包，展示物品和升级槽。不会递归打开包中包。缺失或超限时内容未知。单文件上限 8 MiB，解压后 16 MiB，每组最多 512 槽，每份文件最多预览 4096 个模组槽位。
+- **同一存储 UUID 指向相同的背包内容**，即使物品材质或持有人不同。两份玩家原档相同也可能存在包内变化。恢复物品栏或末影箱中的背包只恢复物品及引用，不会恢复独立内容。独立装备、Curios、背包内部及升级槽仅供查看与对比。
+
 
 **导出前核对快照号和 UUID。** 持有面板访问权限的人可以下载原档，请限制面板访问并保护下载文件。只导出所选 UUID 的 `.dat`，不含进度、统计、实体区块或模组独立文件。若需恢复，先停服并完整备份世界，在隔离副本核对模组环境、实体和物品，再决定是否替换对应文件。单独回滚玩家可能复制已转移的物品，或导致坐骑与世界状态不一致。
 
@@ -19,7 +28,7 @@
 5. **离线面板**默认只读玩家数据。用以下命令明确指定已停服的目标世界。确认时获取世界 session.lock，校验后立即原子替换。离线无法验证加载的模组，建议先使用独立副本。
 
 ```sh
-java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.5.0-all.jar web --repo forkworld/repository.db --player-world world
+java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.6.0-all.jar web --repo forkworld/repository.db --player-world world
 ```
 
 保护目录位于数据库旁的 `<数据库名>.player-recovery/`，必须在世界外。每次确认保留同一任务 ID 的 `.original.dat`、`.merged.dat` 和 `.json`，不自动清理。启动计划要求该目录支持硬链接。回退时先取消尚未应用的计划，停服并另存现状，对照 JSON 中的路径、UUID 和 original SHA-256，再将对应 `.original.dat` 复制回原路径。若玩家已经上线，回退整个文件可能覆盖后续进度。仅可信管理员可持有面板令牌或修改保护目录。
@@ -32,7 +41,7 @@ java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.5.0-all.jar web --r
 
 ### 中文名称
 
-地图、任务、玩家轨迹、物品、乘坐实体和恢复确认会优先展示中文，保留原始 ID 用于核对。未收录的条目显示导入的英文名或原始 ID。玩家详情支持按中文名、ID 和组件筛选背包与末影箱。筛选不改变恢复选择。
+地图、任务、玩家轨迹、物品、乘坐实体和恢复确认会优先展示中文，保留原始 ID 用于核对。未收录的条目显示导入的英文名或原始 ID。玩家详情支持按中文名、ID 和组件筛选所有随身物品。筛选不改变恢复选择。
 
 面板顶部「中文名称 → 导入语言包或图鉴」可以多选 JSON，支持原版或模组的 `zh_cn.json`、旧版物品图鉴、下方 CLI 生成的新图鉴，也可自定义名称表。名称按类别区分，后导入的中文可以更新已有名称。导入仅在浏览器中处理。勾选「在本机记住名称」后，同一浏览器和站点可跨刷新保留名称，图标仅本次有效。「清除导入」恢复内置名称。
 
@@ -48,8 +57,8 @@ java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.5.0-all.jar web --r
 可在游戏客户端所在机器**离线**运行以下命令，分别生成模组和原版图鉴。输出文件不能已存在。部分客户端的中文语言文件独立于游戏 JAR，可另行导入。
 
 ```sh
-java -jar forkworld-cli-0.5.0-all.jar items --mods mods --out mods-items.json --delay-ms 30
-java -jar forkworld-cli-0.5.0-all.jar items --mods client.jar --out vanilla-items.json
+java -jar forkworld-cli-0.6.0-all.jar items --mods mods --out mods-items.json --delay-ms 30
+java -jar forkworld-cli-0.6.0-all.jar items --mods client.jar --out vanilla-items.json
 ```
 
 名称优先中文，其次英文。按同名静态物品或方块纹理匹配，单张 PNG 最大 128×128、32 KiB，每份图鉴约 24 MiB 图像预算。动态模型、动画和不匹配的资源可能只显示名称或 ID。无需在服务端提取资源。
@@ -93,7 +102,7 @@ java -jar forkworld-cli-0.5.0-all.jar items --mods client.jar --out vanilla-item
 6. 离线模式必须明确指定世界。示例中 `/mnt/archive` 应替换为实际备份盘。确认后由任务中心执行，须取得世界锁。不要同时运行其他存档编辑器。
 
 ```sh
-java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.5.0-all.jar web --repo forkworld/repository.db --cleanup-world world --cleanup-backups /mnt/archive/region-backups
+java --enable-native-access=ALL-UNNAMED -jar forkworld-cli-0.6.0-all.jar web --repo forkworld/repository.db --cleanup-world world --cleanup-backups /mnt/archive/region-backups
 ```
 
 每批最多覆盖 64 个区域坐标、4096 个目标文件。仅检查选区所涉及的 MCA 文件头、未对齐文件的末记录长度及末扇区和外部引用，必要时枚举对应层的单级目录（最多 16384 项）。局部整理按物理扇区顺序复制保留内容，不解压 NBT，整区清空时不重写。默认在每个文件和约每 4 MiB 复制后暂停 120 ms，可改为 40 ms 或不限速。频繁预览、跨盘校验和大量停服任务仍会产生 I/O。请为管理器预留足够的停服时间。
