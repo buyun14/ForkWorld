@@ -14,6 +14,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -179,6 +180,58 @@ class ForkWorldWebServerTest {
             assertEquals(200, tile.statusCode());
             assertEquals("image/png", tile.headers().firstValue("Content-Type").orElse(""));
             assertEquals((byte) 0x89, tile.body()[0]);
+            assertTrue(tile.headers().firstValue("Cache-Control").orElseThrow().contains("no-store"));
+            String rev = com.google.gson.JsonParser.parseString(status.body()).getAsJsonObject()
+                    .get("terrainRevision").getAsString();
+            var versioned = HttpRequest.newBuilder(URI.create(tile.uri() + "&rev=" + rev))
+                    .header("Authorization", "Bearer test-secret-token").build();
+            var cached = client.send(versioned, HttpResponse.BodyHandlers.ofByteArray());
+            assertTrue(cached.headers().firstValue("Cache-Control").orElseThrow().contains("immutable"));
+            assertArrayEquals(tile.body(), cached.body());
+            web.reloadAssets();
+            var stale = client.send(versioned, HttpResponse.BodyHandlers.ofByteArray());
+            assertTrue(stale.headers().firstValue("Cache-Control").orElseThrow().contains("no-store"));
+        }
+    }
+
+    @Test
+    void terrainLimitsAndWarmup(@TempDir Path tmp) throws Exception {
+        var world = Files.createDirectory(tmp.resolve("world"));
+        Files.writeString(world.resolve("level.dat"), "test");
+        com.forkworld.core.anvil.AnvilRegionWriter.writeRegion(world.resolve("region/r.0.0.mca"),
+                Map.of(0, new com.forkworld.core.anvil.AnvilRegionReader.ChunkEntry(0, 2, 1, new byte[8])));
+        try (var repo = ForkWorldRepository.open(tmp.resolve("test.db"));
+             var web = new ForkWorldWebServer(repo, null, tmp, "127.0.0.1", 0, "test")) {
+            repo.backup(world, BackupOptions.defaults("main", "test"), null, null);
+            var pause = new java.util.concurrent.atomic.AtomicBoolean(true);
+            web.configureTerrain(2, true, true, true, pause::get);
+            web.start();
+            web.warmTerrain(1);
+            var client = HttpClient.newHttpClient();
+            String base = "http://127.0.0.1:" + web.actualPort() + "/api/";
+            var status = HttpRequest.newBuilder(URI.create(base + "status")).header("Authorization", "Bearer test").build();
+            assertTrue(client.send(status, HttpResponse.BodyHandlers.ofString()).body().contains("\"terrainWarmed\":0"));
+            pause.set(false);
+            String stats = "";
+            for (int i = 0; i < 50; i++) {
+                stats = client.send(status, HttpResponse.BodyHandlers.ofString()).body();
+                if (stats.contains("\"terrainWarmed\":1")) break;
+                Thread.sleep(50);
+            }
+            assertTrue(stats.contains("\"terrainWarmed\":1"), stats);
+            String tile = base + "map/tile?ref=1&dim=minecraft:overworld&tx=0&tz=0";
+            for (String bad : new String[]{"&lod=-1", "&lod=5", "&y=-2049", "&y=2048", "&lod=2&compare=1"}) {
+                var request = HttpRequest.newBuilder(URI.create(tile + bad)).header("Authorization", "Bearer test").build();
+                assertEquals(400, client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode());
+            }
+            var request = HttpRequest.newBuilder(URI.create(tile + "&lod=1&y=-1")).header("Authorization", "Bearer test").build();
+            var response = client.send(request, HttpResponse.BodyHandlers.ofByteArray());
+            for (int i = 0; i < 4 && response.statusCode() == 202; i++) {
+                assertTrue(response.headers().firstValue("Cache-Control").orElseThrow().contains("no-store"));
+                response = client.send(request, HttpResponse.BodyHandlers.ofByteArray());
+            }
+            assertEquals(200, response.statusCode());
+            assertEquals((byte) 0x89, response.body()[0]);
         }
     }
 

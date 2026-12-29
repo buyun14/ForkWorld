@@ -31,6 +31,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
+import com.forkworld.core.render.SurfaceCache;
+import com.forkworld.core.render.TerrainDisk;
+import com.forkworld.core.render.TerrainPyramid;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -66,7 +69,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
     private static final long MAX_USERCACHE_BYTES = 4L * 1024 * 1024;
     private record CachedNames(Path path, long modifiedMillis, Map<String, String> names) {}
     // Bound concurrent tile buffers and read-only connections independently of HTTP threads.
-    private final java.util.concurrent.Semaphore tileSlots = new java.util.concurrent.Semaphore(2, true);
+    private java.util.concurrent.Semaphore tileSlots = new java.util.concurrent.Semaphore(2, true);
     private final ResponseCache responses = new ResponseCache();
     private final java.util.concurrent.atomic.LongAdder requests = new java.util.concurrent.atomic.LongAdder();
     private final java.util.concurrent.atomic.LongAdder elapsed = new java.util.concurrent.atomic.LongAdder();
@@ -77,6 +80,17 @@ public final class ForkWorldWebServer implements AutoCloseable {
     private final String bindHost;
     private final int requestedPort;
     private final String token;
+    private record Terrain(String revision, SurfaceCache cache) {}
+    private volatile Terrain terrain;
+    private long surfaceBytes;
+    private TerrainDisk terrainDisk;
+    private int diskMiB = 512;
+    private boolean biomeTint = true, waterDepth = true, background = true;
+    private java.util.function.BooleanSupplier pauseWarmup = () -> false;
+    private Thread warmup;
+    private final LinkedHashMap<Object, TerrainPyramid> partialTiles = new LinkedHashMap<>(16, .75f, true);
+    private final java.util.concurrent.atomic.LongAdder warmed = new java.util.concurrent.atomic.LongAdder();
+    private int tileConcurrency = 2;
     private volatile Map<String, Integer> colors = Map.of();
     private volatile Path serverCatalog;
     private volatile CachedNames cachedUsernames;
@@ -103,7 +117,32 @@ public final class ForkWorldWebServer implements AutoCloseable {
     public void configureCache(int mib) {
         if (mib < 0) throw new IllegalArgumentException("Negative cache budget");
         repository.setViewCacheMiB(mib - mib / 8);
-        responses.configure((long) (mib / 8) << 20);
+        surfaceBytes = (long) (mib / 8) << 19;
+        responses.configure(surfaceBytes);
+        resetTerrain();
+    }
+
+    public synchronized void configureTileConcurrency(int count) {
+        if (server != null || count < 1 || count > 8) throw new IllegalArgumentException("Invalid tile concurrency");
+        tileConcurrency = count;
+        tileSlots = new java.util.concurrent.Semaphore(count, true);
+    }
+
+    public synchronized void configureTerrain(int mib, boolean precompute, boolean tint, boolean water,
+                                              java.util.function.BooleanSupplier paused) {
+        if (server != null || mib < 0 || mib > 16384) throw new IllegalArgumentException("Invalid terrain settings");
+        diskMiB = mib;
+        background = precompute;
+        biomeTint = tint;
+        waterDepth = water;
+        pauseWarmup = paused;
+    }
+
+    private void resetTerrain() {
+        if (warmup != null) warmup.interrupt();
+        synchronized (partialTiles) { partialTiles.clear(); }
+        terrain = new Terrain(java.util.UUID.randomUUID().toString(),
+                new SurfaceCache(colors, surfaceBytes, terrainDisk, biomeTint, waterDepth));
     }
 
     public static String generateToken() {
@@ -126,6 +165,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
                 LOGGER.warn("Keeping previous block colors: {}", e.getMessage());
             }
         }
+        resetTerrain();
         responses.clear();
     }
 
@@ -141,6 +181,9 @@ public final class ForkWorldWebServer implements AutoCloseable {
                 LOGGER.warn("Using built-in block colors: {}", e.getMessage());
             }
         }
+        Path db = repository.dbPath();
+        terrainDisk = new TerrainDisk(db.resolveSibling(db.getFileName() + ".terrain.db"), diskMiB);
+        resetTerrain();
         Path catalog = repository.dbPath().resolveSibling("items-catalog.json");
         serverCatalog = null;
         if (Files.isRegularFile(catalog)) {
@@ -179,6 +222,36 @@ public final class ForkWorldWebServer implements AutoCloseable {
         return "http://" + displayHost + ":" + actualPort() + "/?token=" + token;
     }
 
+    /** Only scheduled after commit. Never block the backup worker on terrain generation. */
+    public synchronized void warmTerrain(long snapshot) {
+        if (server == null || !background || terrainDisk == null || !terrainDisk.enabled()) return;
+        if (warmup != null) warmup.interrupt();
+        Terrain generation = terrain;
+        warmup = Thread.ofPlatform().daemon().priority(Thread.MIN_PRIORITY).name("ForkWorld-terrain").start(() -> {
+            try {
+                while (pauseWarmup.getAsBoolean()) Thread.sleep(500);
+                for (var tile : repository.changedTerrainTiles(snapshot)) {
+                    Thread.sleep(100);
+                    while (pauseWarmup.getAsBoolean() || tileSlots.hasQueuedThreads()
+                            || tileSlots.availablePermits() != tileConcurrency) Thread.sleep(250);
+                    if (generation != terrain || !generation.cache().disk().enabled()) return;
+                    tileSlots.acquire();
+                    try {
+                        TerrainPyramid.leaf(repository, generation.cache(), snapshot, tile.dimension(),
+                                tile.x(), tile.z(), null, true, null);
+                        warmed.increment();
+                    } finally {
+                        tileSlots.release();
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (IOException | RuntimeException e) {
+                if (!Thread.currentThread().isInterrupted()) LOGGER.warn("Terrain warmup stopped: {}", e.getMessage());
+            }
+        });
+    }
+
     public void clearTileCache() {
         responses.clear();
     }
@@ -186,7 +259,10 @@ public final class ForkWorldWebServer implements AutoCloseable {
     @Override
     public synchronized void close() {
         if (server != null) {
+            if (warmup != null) warmup.interrupt();
             server.stop(1);
+            if (terrainDisk != null) terrainDisk.close();
+            synchronized (partialTiles) { partialTiles.clear(); }
             responses.clear();
             repository.setViewCacheMiB(0);
             server = null;
@@ -614,13 +690,16 @@ public final class ForkWorldWebServer implements AutoCloseable {
             out.put("repoPath", repository.dbPath().toString());
             out.put("stats", stats);
             out.put("materialColors", colors.size());
+            out.put("terrainRevision", terrain.revision());
+            out.put("tileConcurrency", tileConcurrency);
+            out.put("terrainWarmed", warmed.sum());
             out.put("hasServerCatalog", serverCatalog != null && Files.isRegularFile(serverCatalog));
             out.put("autoScanOnModChange", bridge != null && bridge.assetsAutoScanEnabled());
             ModAssetCache cache = this.assetCache;
             out.put("assets", cache != null ? cache.status()
                     : new ModAssetCache.Status(false, false, "", 0L, 0, 0, 0, 0, 0, 0, colors.size(), 0, 0));
             out.put("webPerformance", Map.of("requests", requests.sum(),
-                    "elapsedMillis", elapsed.sum() / 1_000_000, "cache", responses.stats()));
+                    "elapsedMillis", elapsed.sum() / 1_000_000, "cache", responses.stats(), "surfaces", terrain.cache().stats()));
             out.put("compressionPercent", Math.round(stats.compressionRatio() * 1000.0) / 10.0);
             out.put("branches", repository.listBranches());
             out.put("tags", repository.listTags());
@@ -758,27 +837,31 @@ public final class ForkWorldWebServer implements AutoCloseable {
             int tx = Integer.parseInt(requireParam(q, "tx"));
             int tz = Integer.parseInt(requireParam(q, "tz"));
             String compare = q.get("compare");
-            boolean isNether = dim.equals("minecraft:the_nether");
+            Terrain generation = terrain;
 
             String first = stableId(ref);
             String second = compare == null || compare.isBlank() ? "" : stableId(compare);
-            var key = List.of("tile", first, second, dim, tx, tz);
-            byte[] png = responses.get(key, () -> {
-                try {
-                    tileSlots.acquire();
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new IOException("Tile request interrupted", e);
-                }
-                try {
-                    var nbts = repository.readTileChunkNbts(first, dim, tx, tz);
-                    var overlay = second.isEmpty() || second.equals(first) ? null
-                            : repository.tileChanges(first, second, dim, tx, tz);
-                    return ChunkTopDownRenderer.renderTilePng(tx, tz, nbts, isNether, overlay, colors);
-                } finally {
-                    tileSlots.release();
-                }
-            });
+            int level = Integer.parseInt(q.getOrDefault("lod", "0"));
+            Integer ceiling = q.containsKey("y") ? Integer.valueOf(q.get("y")) : null;
+            if (ceiling != null && (ceiling < -2048 || ceiling > 2047))
+                throw new IllegalArgumentException("Y outside section range");
+            if (level != 0 && !second.isEmpty()) throw new IllegalArgumentException("Use client-side diff for LOD");
+            var key = List.of("tile", generation.revision(), first, second, dim, tx, tz, level, String.valueOf(ceiling));
+            byte[] png;
+            try {
+                png = responses.get(key, () -> renderTile(generation, key, first, second, dim, tx, tz, level, ceiling));
+            } catch (PartialTile partial) {
+                ex.getResponseHeaders().set("Cache-Control", "private, no-store");
+                sendBytes(ex, 202, "image/png", partial.preview);
+                return;
+            }
+            // Never retain mutable branch names, legacy requests or mismatched palette generations.
+            if (first.equals(ref) && second.isEmpty() && generation.revision().equals(q.get("rev"))) {
+                ex.getResponseHeaders().set("Cache-Control", "private, max-age=31536000, immutable");
+                ex.getResponseHeaders().add("Vary", "Cookie, Authorization");
+            } else {
+                ex.getResponseHeaders().set("Cache-Control", "private, no-store");
+            }
             sendBytes(ex, 200, "image/png", png);
             return;
         }
@@ -1028,6 +1111,42 @@ public final class ForkWorldWebServer implements AutoCloseable {
     }
 
     // Resolve movable branch/tag names before cache lookup. Deleted snapshots must still fail.
+    // A partial image must never enter the completed response cache (including joined requests).
+    private static final class PartialTile extends IOException {
+        final byte[] preview;
+        PartialTile(byte[] preview) { this.preview = preview; }
+    }
+
+    private byte[] renderTile(Terrain generation, Object key, String first, String second, String dim,
+                              int tx, int tz, int level, Integer ceiling) throws IOException {
+        try {
+            tileSlots.acquire();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Tile request interrupted", e);
+        }
+        try {
+            TerrainPyramid tile;
+            synchronized (partialTiles) { tile = partialTiles.remove(key); }
+            if (tile == null) tile = new TerrainPyramid(Long.parseLong(first), dim, tx, tz, level, ceiling);
+            var overlay = second.isEmpty() || second.equals(first) ? null
+                    : repository.tileChanges(first, second, dim, tx, tz);
+            // Keep the original single-response contract for legacy 1:1 callers.
+            boolean done = tile.advance(repository, generation.cache(), overlay, level == 0 ? Long.MAX_VALUE : 180_000_000L);
+            if (!done) {
+                // Stop after this batch if the client pans away. At most 32 images plus one unfinished leaf per image.
+                synchronized (partialTiles) {
+                    if (generation == terrain) partialTiles.put(key, tile);
+                    while (partialTiles.size() > 32) partialTiles.pollFirstEntry();
+                }
+                throw new PartialTile(tile.png());
+            }
+            return tile.png();
+        } finally {
+            tileSlots.release();
+        }
+    }
+
     private String stableId(String ref) throws IOException {
         return Long.toString(repository.resolveSnapshotInfo(ref).id());
     }
