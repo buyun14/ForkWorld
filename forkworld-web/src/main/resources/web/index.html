@@ -207,6 +207,12 @@
           </div>
           <button type="button" id="gridToggle" title="切换区块与 Region 网格">网格</button>
           <button type="button" id="terrainDiffToggle" title="在真实地形上叠加 A→B 变化标记" hidden>变更叠加</button>
+          <div id="terrainHeight" class="toolGroup" hidden>
+            <button id="autoHeight" type="button" class="active" title="恢复自动地表，下界自动穿透基岩顶">自动地表</button>
+            <label for="heightInput">Y ≤</label>
+            <input id="heightRange" type="range" min="-64" max="320" value="64" aria-label="地形高度上限" />
+            <input id="heightInput" type="number" min="-2048" max="2047" step="1" placeholder="自动" aria-label="精确高度上限" />
+          </div>
           <div id="viewModeGroup">
             <button data-mode="overview" class="active">概览</button><button data-mode="heatmap">热力</button
             ><button data-mode="terrain">地形</button><button data-mode="split">分屏</button

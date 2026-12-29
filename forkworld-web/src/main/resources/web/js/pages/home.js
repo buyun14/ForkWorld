@@ -88,11 +88,14 @@ export function renderHome(st) {
   if (perf) {
     perfDetails.hidden = false;
     const c = perf.cache || {};
+    const surfaces = perf.surfaces;
     const reqs = perf.requests || 0;
     const avg = reqs ? (perf.elapsedMillis / reqs).toFixed(1) : '0.0';
     $('perfStats').innerHTML =
       `累计请求 ${reqs.toLocaleString()} · 累计耗时 ${(perf.elapsedMillis || 0).toLocaleString()} ms（均 ${avg} ms）<br>` +
-      `响应缓存 ${humanBytes(c.bytes || 0)} · 命中 ${c.hits || 0} · 未命中 ${c.misses || 0} · 合并 ${c.joined ?? c.coalesced ?? 0}`;
+      `响应缓存 ${humanBytes(c.bytes || 0)} · 命中 ${c.hits || 0} · 未命中 ${c.misses || 0} · 合并 ${c.joined ?? c.coalesced ?? 0}` +
+      (surfaces ? `<br>地表缓存 ${surfaces.entries} / ${surfaces.capacity} · 命中 ${surfaces.hits} · 未命中 ${surfaces.misses}` +
+        (surfaces.diskEnabled ? `<br>地形磁盘缓存 · 命中 ${surfaces.diskHits} · 写入 ${surfaces.diskWrites} · 待写 ${surfaces.diskQueued || 0} · 跳过 ${surfaces.diskDropped || 0} · 后台处理 ${st.terrainWarmed || 0} 张` : '') : '');
   } else {
     perfDetails.hidden = true;
   }

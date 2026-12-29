@@ -1,5 +1,6 @@
 import { $, state, syncHash } from '../state.js';
-import { api, authQuery, post } from '../api.js';
+import { decodeTile, tileIndex, parentIndex, tileKey, visibleTiles } from '../map/terrain.js';
+import { api, authHeaders, authQuery, post } from '../api.js';
 import { dimensionLabel, updateDimensions } from '../catalog.js';
 import { isBusy, submit } from '../tasks.js';
 import { fail, showConfirmModal, toast } from '../ui.js';
@@ -27,11 +28,14 @@ let lastPreview = 0;
 let missing = [];
 let displayed = '';
 let tileHint = '';
-let overview = null;
+const overviews = new Map();
+const miniatures = new Map();
 let shownDiff = null;
 let framePending = false;
 let inFlight = 0;
-let tileDelay = null;
+let terrainRevision = '';
+let tileConcurrency = 2;
+let heightTimer;
 let chunkLookup = new Map();
 let navigateFn = () => {};
 
@@ -74,6 +78,7 @@ export function updateMapControls() {
     el.disabled = ['split', 'swipe', 'diff'].includes(el.dataset.mode) && !state.refB;
     el.classList.toggle('active', el.dataset.mode === state.mode);
   }
+  $('terrainHeight').hidden = !['terrain', 'swipe', 'split'].includes(state.mode);
   const diffToggle = $('terrainDiffToggle');
   if (diffToggle) {
     diffToggle.hidden = state.mode !== 'terrain' || !state.refB;
@@ -193,7 +198,7 @@ function paintFrame(data) {
   state.index = data.index;
   state.chunkMaxSize = data.chunkMaxSize;
   chunkLookup = data.lookup || new Map();
-  overview = null;
+  overviews.clear();
   displayed = refs();
   $('mapLoading').textContent = '画面 ' + displayed + ' · 预览中';
   updateLegend();
@@ -242,6 +247,8 @@ export async function requestMap() {
       data = {
         chunks,
         index: regionIndex(chunks),
+        levels: [tileIndex(chunks)],
+        masks: new Map(),
         lookup,
         chunkMaxSize: chunks.reduce((m, c) => Math.max(m, c[2]), 1),
       };
@@ -473,7 +480,8 @@ function drawBase(w, h, ppc, side) {
     });
   }
   const margin = 160;
-  if (side || ppc >= 2 || (w + 2 * margin) * (h + 2 * margin) > 8000000) {
+  let overview = overviews.get(side);
+  if (ppc >= 2 || (w + 2 * margin) * (h + 2 * margin) > 8000000) {
     paint(ctx, ox, oz, w, h);
     return;
   }
@@ -491,6 +499,7 @@ function drawBase(w, h, ppc, side) {
     image.height = h + 2 * margin;
     paint(image.getContext('2d'), ox + margin, oz + margin, image.width, image.height);
     overview = { mode: state.mode, ppc, ox, oz, w, h, image };
+    overviews.set(side, overview);
   }
   ctx.drawImage(overview.image, ox - overview.ox - margin, oz - overview.oz - margin);
 }
@@ -664,26 +673,27 @@ function renderFrame() {
   ctx.fillRect(0, 0, canvas.clientWidth, h);
   if (!current) return;
   const terrain = dual || state.mode === 'terrain';
-  const left = Math.floor((state.camX - w / 2 / ppc) / 16);
-  const right = Math.floor((state.camX + w / 2 / ppc) / 16);
-  const top = Math.floor((state.camZ - h / 2 / ppc) / 16);
-  const bottom = Math.floor((state.camZ + h / 2 / ppc) / 16);
-  const budget = (right - left + 1) * (bottom - top + 1) * (dual ? 2 : 1) <= 64;
   const refsList = dual ? [state.refA, state.refB] : [state.refA];
-  const compareForTile = state.mode === 'terrain' && state.terrainDiff && state.refB ? state.refB : '';
-  const layers = refsList.map((id) => id + '|' + compareForTile + '|' + state.dim);
-  cancelTilesOutside(
-    (e) =>
-      terrain &&
-      ready &&
-      budget &&
-      layers.includes(e.layer) &&
-      e.tx >= left &&
-      e.tx <= right &&
-      e.tz >= top &&
-      e.tz <= bottom,
-  );
-  const hint = budget ? '' : '· 放大以加载地形';
+  let lod = Math.max(0, Math.min(4, Math.floor(Math.log2(16 / ppc))));
+  let tiles = [];
+  if (terrain && ready) {
+    for (;;) {
+      while (current.levels.length <= lod) current.levels.push(parentIndex(current.levels.at(-1)));
+      tiles = visibleTiles(current.levels[lod], refsList, state.dim, w, h, state.camX, state.camZ, ppc,
+        cut, state.mode === 'swipe', lod, state.terrainY);
+      if (tiles.length <= 96 || lod === 4) break;
+      lod++;
+    }
+  }
+  const visible = tiles.slice(0, 96);
+  scheduleTiles(visible);
+  const loading = visible.filter(t => {
+    const entry = state.tileImages.get(t.key);
+    return !entry || entry.controller;
+  }).length;
+  const hint = '· 1 像素 = ' + (1 << lod) + ' 方块' + (state.terrainY === null ? '' : ' · Y ≤ ' + state.terrainY)
+    + (loading ? ' · 加载中 ' + (visible.length - loading) + '/' + visible.length : '')
+    + (tiles.length > visible.length ? ' · 优先显示中心地形' : '');
   if (tileHint !== hint) {
     tileHint = hint;
     updateLegend();
@@ -696,11 +706,17 @@ function renderFrame() {
       ctx.clip();
       if (i && split()) ctx.translate(w, 0);
     }
-    if (terrain && budget && ready) {
-      drawTerrainTiles(refsList[i], compareForTile, layers[i], ppc, left, right, top, bottom);
+    if (terrain && ready) {
+      const partial = tiles.length > visible.length || (lod > 0 && loading > 0);
+      if (partial) {
+        drawBase(w, h, ppc, i ? 'B' : 'A');
+        drawMiniatures(refsList[i], w, h, ppc);
+      }
+      drawTerrainTiles(visible, i, ppc, partial);
     } else {
-      drawBase(w, h, ppc, dual ? (i ? 'B' : 'A') : null);
+      drawBase(w, h, ppc, dual ? (i ? 'B' : 'A') : terrain ? 'A' : null);
     }
+    if (ready && state.mode === 'terrain' && state.terrainDiff && state.refB) drawChanges(w, h, ppc);
     overlay(w, h, ppc);
     ctx.restore();
   }
@@ -742,78 +758,184 @@ function overlay(w, h, ppc) {
   }
 }
 
-function settleTerrain() {
-  clearTimeout(tileDelay);
-  tileDelay = setTimeout(() => {
-    tileDelay = null;
-    if (state.page === 'map' && ready) draw();
-  }, 140);
+export function configureTerrain(revision, concurrency) {
+  tileConcurrency = Math.max(1, Math.min(8, Number(concurrency) || 2));
+  if (revision === terrainRevision) return;
+  terrainRevision = revision;
+  cancelTilesOutside();
+  for (const tile of state.tileImages.values()) tile.img?.close?.();
+  state.tileImages.clear();
+  miniatures.clear();
+  draw();
 }
 
 function cancelTilesOutside(keep = () => false) {
   for (const [key, entry] of state.tileImages) {
-    if (!entry.loaded && !keep(entry)) {
+    if (entry.controller && !keep(key)) {
       state.tileImages.delete(key);
-      entry.img.onload = entry.img.onerror = null;
-      inFlight--;
-      entry.img.removeAttribute('src');
+      entry.controller.abort();
+      entry.img?.close?.();
     }
   }
 }
 
-function drawTerrainTiles(ref, compare, layer, ppc, tMinX, tMaxX, tMinZ, tMaxZ) {
-  ctx.imageSmoothingEnabled = false;
-  for (let tz = tMinZ; tz <= tMaxZ; tz++) {
-    for (let tx = tMinX; tx <= tMaxX; tx++) {
-      const key = `${layer}|${tx}|${tz}`;
-      let entry = state.tileImages.get(key);
-      if (!entry) {
-        if (tileDelay || state.dragging || inFlight >= 2) continue;
-        inFlight++;
-        const img = new Image();
-        entry = { img, loaded: false, layer, tx, tz };
-        if (state.tileImages.size >= 128) {
-          const oldest = state.tileImages.keys().next().value;
-          const old = state.tileImages.get(oldest);
-          state.tileImages.delete(oldest);
-          if (!old.loaded) {
-            old.img.onload = old.img.onerror = null;
-            inFlight--;
-            old.img.removeAttribute('src');
-          }
-        }
-        img.onload = () => {
-          inFlight--;
-          if (state.tileImages.get(key) === entry) {
-            entry.loaded = true;
-            draw();
-          }
-        };
-        img.onerror = () => {
-          if (state.tileImages.get(key) === entry) {
-            inFlight--;
-            entry.failed = entry.loaded = true;
-            toast('地形瓦片加载失败，可点击刷新重试');
-            draw();
-          }
-        };
-        img.src =
-          `/api/map/tile?ref=${encodeURIComponent(ref)}&dim=${encodeURIComponent(state.dim)}&tx=${tx}&tz=${tz}` +
-          (compare ? `&compare=${encodeURIComponent(compare)}` : '') +
-          authQuery();
+async function loadTile({ key, ref, dim, tx, tz, lod, ceiling }) {
+  const controller = new AbortController();
+  const entry = { controller };
+  state.tileImages.set(key, entry);
+  inFlight++;
+  try {
+    const params = new URLSearchParams({ ref, dim, tx, tz, lod, rev: terrainRevision });
+    if (ceiling !== null) params.set('y', ceiling);
+    for (;;) {
+      const response = await fetch('/api/map/tile?' + params, { headers: authHeaders(), signal: controller.signal });
+      if (!response.ok) throw Error('HTTP ' + response.status);
+      const image = await decodeTile(await response.blob());
+      if (state.tileImages.get(key) !== entry) {
+        image.close?.();
+        return;
       }
-      state.tileImages.delete(key);
-      state.tileImages.set(key, entry);
-      const [sx, sy] = worldToScreen(tx * 16, tz * 16);
-      const size = 16 * ppc;
-      if (entry.failed) continue;
-      if (entry.loaded) ctx.drawImage(entry.img, sx, sy, size, size);
-      else {
-        ctx.fillStyle = '#141a24';
-        ctx.fillRect(sx, sy, size - 1, size - 1);
-      }
+      entry.img?.close?.();
+      entry.img = image;
+      if (response.status !== 202) break;
+      draw();
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    // Retain a cheap overview of explored tiles beyond the full-resolution LRU.
+    const preview = document.createElement('canvas');
+    preview.width = preview.height = 16;
+    const context = preview.getContext('2d');
+    context.imageSmoothingQuality = 'high';
+    context.drawImage(entry.img, 0, 0, 16, 16);
+    remember(miniatures, key, { ref, dim, tx, tz, lod, ceiling, preview }, 512);
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      entry.img?.close?.();
+      entry.img = null;
+      entry.failed = true;
+      toast('地形瓦片加载失败，可点击刷新重试');
+    }
+  } finally {
+    entry.controller = null;
+    inFlight--;
+    draw();
+  }
+}
+
+function scheduleTiles(tiles) {
+  const wanted = new Set(tiles.map((tile) => tile.key));
+  cancelTilesOutside((key) => wanted.has(key));
+  const limit = state.dragging ? Math.min(2, tileConcurrency) : tileConcurrency;
+  for (const tile of tiles) {
+    const entry = state.tileImages.get(tile.key);
+    if (entry) {
+      state.tileImages.delete(tile.key);
+      state.tileImages.set(tile.key, entry);
+    } else if (inFlight < limit) {
+      loadTile(tile);
     }
   }
+  for (const [key, entry] of state.tileImages) {
+    if (state.tileImages.size <= 128) break;
+    if (!wanted.has(key)) {
+      state.tileImages.delete(key);
+      entry.img?.close?.();
+    }
+  }
+}
+
+function drawMiniatures(ref, w, h, ppc) {
+  for (const tile of miniatures.values()) {
+    if (tile.ref !== ref || tile.dim !== state.dim || tile.ceiling !== state.terrainY) continue;
+    const width = 16 << tile.lod;
+    const span = width * ppc;
+    const [x, z] = worldToScreen(tile.tx * width, tile.tz * width);
+    if (x < w && z < h && x + span > 0 && z + span > 0) ctx.drawImage(tile.preview, x, z, span, span);
+  }
+}
+
+// Adjacent tiles share rounded device-pixel edges at fractional zoom and display scaling.
+function tileRect(tile) {
+  const dpr = window.devicePixelRatio || 1;
+  const snap = value => Math.round(value * dpr) / dpr;
+  const x = snap(tile.x), z = snap(tile.z);
+  return [x, z, snap(tile.x + tile.size) - x, snap(tile.z + tile.size) - z];
+}
+
+function drawParent(tile) {
+  for (let level = tile.lod + 1; level <= 4; level++) {
+    const scale = 1 << (level - tile.lod);
+    const x = Math.floor(tile.tx / scale), z = Math.floor(tile.tz / scale);
+    const parent = state.tileImages.get(tileKey(tile.ref, tile.dim, x, z, level, tile.ceiling));
+    if (!parent?.img || parent.controller) continue;
+    const width = 256 / scale;
+    ctx.drawImage(parent.img, (tile.tx - x * scale) * width, (tile.tz - z * scale) * width,
+      width, width, ...tileRect(tile));
+    return true;
+  }
+  return false;
+}
+
+function drawTerrainTiles(tiles, side, ppc, partial) {
+  ctx.imageSmoothingEnabled = ppc < 16;
+  for (const tile of tiles) {
+    if (tile.side !== side) continue;
+    const entry = state.tileImages.get(tile.key);
+    const { x, z, size } = tile;
+    if (entry?.img) {
+      ctx.drawImage(entry.img, ...tileRect(tile));
+      continue;
+    }
+    if (!entry?.failed && drawParent(tile)) continue;
+    const fallback = miniatures.get(tile.key);
+    if (fallback) {
+      ctx.drawImage(fallback.preview, ...tileRect(tile));
+      continue;
+    }
+    if (partial && !entry?.failed) continue;
+    if (tile.lod) {
+      ctx.fillStyle = '#66323b';
+      ctx.fillRect(x, z, size, size);
+      continue;
+    }
+    // Rasterize the generated footprint once, not 256 lookups per tile on every animation frame.
+    const maskKey = tile.key + (entry?.failed ? '|failed' : '|loading');
+    let mask = current.masks.get(maskKey);
+    if (!mask) {
+      mask = document.createElement('canvas');
+      mask.width = mask.height = 16;
+      const context = mask.getContext('2d');
+      context.fillStyle = entry?.failed ? '#66323b' : '#25415a';
+      for (let dz = 0; dz < 16; dz++) {
+        for (let dx = 0; dx < 16; dx++) {
+          const row = chunkLookup.get((tile.tx * 16 + dx) + ',' + (tile.tz * 16 + dz));
+          if (row && row[4] !== (side ? 3 : 1)) context.fillRect(dx, dz, 1, 1);
+        }
+      }
+      remember(current.masks, maskKey, mask, 128);
+    }
+    ctx.drawImage(mask, x, z, size, size);
+  }
+}
+
+function drawChanges(w, h, ppc) {
+  const [ox, oz] = worldToScreen(0, 0);
+  const colors = ['', '#22c55e', '#f59e0b', '#ef4444'];
+  ctx.save();
+  ctx.lineWidth = Math.min(2, ppc / 8);
+  visibleRegions(state.index, ox, oz, w, h, ppc, ([cx, cz, , , status]) => {
+    if (!status) return;
+    const x = ox + cx * ppc;
+    const z = oz + cz * ppc;
+    ctx.fillStyle = ctx.strokeStyle = colors[status];
+    ctx.globalAlpha = ppc < 5 ? 0.8 : 0.25;
+    ctx.fillRect(x, z, Math.max(1, ppc), Math.max(1, ppc));
+    if (ppc >= 5) {
+      ctx.globalAlpha = 0.78;
+      ctx.strokeRect(x, z, ppc, ppc);
+    }
+  });
+  ctx.restore();
 }
 
 async function inspectSelection(rect) {
@@ -1018,7 +1140,6 @@ async function previewHotOp(action) {
 
 export function zoomBy(factor) {
   state.pxPerChunk = Math.max(0.02, Math.min(40, state.pxPerChunk * factor));
-  settleTerrain();
   syncHash();
   draw();
 }
@@ -1044,7 +1165,32 @@ export function clearSelection() {
   showActivity();
 }
 
+export function setTerrainHeight(value) {
+  clearTimeout(heightTimer);
+  state.terrainY = value;
+  $('autoHeight').classList.toggle('active', value === null);
+  const slider = $('heightRange');
+  slider.min = Math.min(-64, value ?? 64);
+  slider.max = Math.max(320, value ?? 64);
+  slider.value = value ?? 64;
+  $('heightInput').value = value ?? '';
+  syncHash();
+  draw();
+}
+
 export function initMapEvents() {
+  const slider = $('heightRange');
+  const field = $('heightInput');
+  $('autoHeight').onclick = () => setTerrainHeight(null);
+  slider.oninput = () => {
+    field.value = slider.value;
+    clearTimeout(heightTimer);
+    heightTimer = setTimeout(() => setTerrainHeight(Number(slider.value)), 180);
+  };
+  slider.onchange = () => setTerrainHeight(Number(slider.value));
+  field.onchange = () => setTerrainHeight(field.value === '' ? null
+    : Math.max(-2048, Math.min(2047, Math.round(Number(field.value)))));
+
   setAtlasHooks({
     isReady: () => ready,
     frameKey,
@@ -1227,7 +1373,7 @@ export function initMapEvents() {
     } else if (state.dragging) {
       state.dragging = false;
       canvas.classList.remove('panning');
-      settleTerrain();
+      draw();
       syncHash();
       if (!moved && e.target === canvas) {
         const rect = canvas.getBoundingClientRect();
@@ -1251,11 +1397,13 @@ export function initMapEvents() {
       const [afterX, afterZ] = screenToWorld(x, y);
       state.camX += wx - afterX;
       state.camZ += wz - afterZ;
-      settleTerrain();
       syncHash();
       draw();
     },
     { passive: false },
   );
   window.addEventListener('resize', resizeCanvas);
+  new ResizeObserver(() => {
+    if (state.page === 'map') resizeCanvas();
+  }).observe($('canvasWrap'));
 }

@@ -208,7 +208,7 @@ export function slotLayout(inventoryItems = [], enderItems = []) {
 export function encodeHash(params = {}) {
   const page = params.page || 'home';
   const q = new URLSearchParams();
-  for (const key of ['a', 'b', 'dim', 'x', 'z', 'zoom', 'mode', 'player']) {
+  for (const key of ['a', 'b', 'dim', 'x', 'z', 'y', 'zoom', 'mode', 'player']) {
     const v = params[key];
     if (v !== undefined && v !== null && v !== '') {
       q.set(key, String(v));
@@ -233,7 +233,7 @@ export function decodeHash(hash) {
       const v = q.get(key);
       if (v) out[key] = v;
     }
-    for (const key of ['x', 'z', 'zoom']) {
+    for (const key of ['x', 'z', 'y', 'zoom']) {
       const v = q.get(key);
       if (v !== null && v !== '') {
         const n = Number(v);

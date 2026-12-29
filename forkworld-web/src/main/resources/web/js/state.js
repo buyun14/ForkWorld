@@ -30,6 +30,7 @@ export const state = {
   tool: 'pan',
   showGrid: false,
   terrainDiff: false,
+  terrainY: null,
   chunks: [],
   index: null,
   chunkMaxSize: 1,
@@ -94,6 +95,7 @@ export function buildShareHash() {
     params.z = Math.round(state.camZ * 10) / 10;
     params.zoom = Math.round(state.pxPerChunk * 100) / 100;
     params.mode = state.mode;
+    params.y = state.terrainY;
   } else if (state.page === 'players') {
     params.a = $('playersRef')?.value || '';
     params.b = $('playersBase')?.value || '';

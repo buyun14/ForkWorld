@@ -699,6 +699,11 @@ article,
   color: var(--accent);
   box-shadow: 0 1px 4px #18183124;
 }
+#terrainHeight { gap: 5px; }
+#terrainHeight label { white-space: nowrap; font-size: 12px; }
+#heightRange { width: 100px; min-height: 18px; padding: 0; accent-color: var(--accent); }
+#heightInput { width: 76px; min-height: 27px; padding: 2px 4px; }
+#terrainHeight:has(.active) input { opacity: 0.65; }
 #selectDim {
   max-width: 210px;
 }

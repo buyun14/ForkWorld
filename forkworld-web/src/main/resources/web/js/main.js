@@ -24,6 +24,8 @@ import { bumpInspectionEpoch, loadPlayers, setPlayersHooks } from './pages/playe
 import { loadEnvironment } from './pages/env.js';
 import {
   clearFailedTiles,
+  configureTerrain,
+  setTerrainHeight,
   clearScrubAndTiles,
   clearSelection,
   draw,
@@ -113,6 +115,7 @@ async function refreshAll() {
     ]);
     if (epoch !== refreshEpoch) return;
     markCookieConfirmed();
+    configureTerrain(st.terrainRevision, st.tileConcurrency);
     state.online = !!st.onlineServer;
     showDisk(st.cleanup);
     state.live = st.live || null;
@@ -297,6 +300,7 @@ function restoreInitialHash() {
   if (Number.isFinite(parsed.x)) state.camX = parsed.x;
   if (Number.isFinite(parsed.z)) state.camZ = parsed.z;
   if (Number.isFinite(parsed.zoom)) state.pxPerChunk = Math.max(0.02, Math.min(40, parsed.zoom));
+  if (Number.isInteger(parsed.y) && parsed.y >= -2048 && parsed.y <= 2047) setTerrainHeight(parsed.y);
   if (parsed.player) state.selectedPlayer = parsed.player;
   if (parsed.page && parsed.page !== 'home') {
     navigate(parsed.page);
@@ -324,7 +328,7 @@ function boot() {
     onRefresh: refreshAll,
     onAnalysis: applyAnalysis,
     onAssetsUpdated: () => {
-      state.tileImages.clear();
+      configureTerrain('', 2);
       staleDismissed = false;
       loadServerAssets(true);
       draw();
