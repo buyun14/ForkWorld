@@ -1456,3 +1456,15 @@ dialog .row {
 #diskState { white-space: pre-line; overflow-wrap: anywhere; }
 #diskSection p, #hotOpSection p { line-height: 1.65; }
 #resetTiming, #diskDelay { min-width: 0; }
+
+#profile section { overflow-x: auto; padding: 0 3px 6px; }
+#profile section h3 { font-size: 14px; margin: 12px 0 6px; }
+.mc-equip > div { text-align: center; font-size: 11px; }
+.mc-equip .mc-slot { width: 100%; margin-bottom: 4px; }
+.mc-slot.held { outline: 2px solid var(--accent); outline-offset: 1px; }
+#profile .mc-slot-detail { position: sticky; top: 0; z-index: 2; background: var(--surface-2); max-height: 28vh; overflow: auto; }
+
+.playerCategories { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.playerCategories button { font-size: 12px; padding: 4px 9px; }
+.playerCategories button[aria-pressed="true"] { background: var(--accent); color: white; }
+#profile section small { overflow-wrap: anywhere; }

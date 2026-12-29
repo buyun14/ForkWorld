@@ -7,7 +7,7 @@ import {
   gfsPreview,
   parseCoords,
   regionIndex,
-  slotLayout,
+  slotLayout, playerGroups, possibleMoves,
   visibleRegions,
 } from '../../main/resources/web/js/utils.js';
 
@@ -138,4 +138,25 @@ test('encodeHash and decodeHash round-trip cleanly', () => {
   });
   assert.equal(decodeHash('#/unknown?a=1'), null);
   assert.equal(decodeHash(''), null);
+});
+
+test('equipment swap and Curios storage are searchable without aliasing inventory slots', () => {
+  const chest = {id: 'minecraft:netherite_chestplate'};
+  const wing = {id: 'minecraft:elytra'};
+  const bag = {id: 'sophisticatedbackpacks:gold_backpack', storageId: 'a'};
+  const base = playerGroups({Inventory:[{...chest,Slot:4}], equipment:{chest:wing}});
+  const target = playerGroups({
+    Inventory:[{...wing,Slot:4}], equipment:{chest},
+    curios:{back:[{},bag], 'ring:cosmetic':[{}, {id:'mod:ring'}]},
+    backpacks:{a:{inventory:[{}, {id:'mod:ore'}], upgrades:[{id:'mod:upgrade'}]}},
+  });
+  assert.equal(target.get('gear').items.get('胸部'), chest);
+  assert.equal(target.get('curio-back').items.get(1), bag);
+  assert.equal(target.get('curio-ring:cosmetic').items.get(1).id, 'mod:ring');
+  assert.equal(target.get('bag-a').items.get(1).id, 'mod:ore');
+  assert.equal(target.get('bag-a-upgrades').items.get(0).id, 'mod:upgrade');
+  assert.equal(possibleMoves(base,target).length, 2);
+  assert.ok(playerGroups({curios:{back:[bag]}}).get('bag-a').warning);
+  assert.equal(playerGroups({Inventory:[{...wing,Slot:102}]}).get('gear').items.get('胸部').id, wing.id);
+  assert.equal(possibleMoves(base,playerGroups({Inventory:[{...wing,Slot:2},{...wing,Slot:3}]})).length,0);
 });

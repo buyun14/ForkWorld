@@ -2,7 +2,7 @@ import { $, state, syncHash } from '../state.js';
 import { api, authHeaders, clearInspectionCache, download, post, readInspection } from '../api.js';
 import { iconSrc, names, resourceLabel, updateIcon, updateLabel } from '../catalog.js';
 import { showConfirmModal, toast } from '../ui.js';
-import { esc, fmtTime, humanBytes, slotLayout } from '../utils.js';
+import { esc, fmtTime, humanBytes, playerGroups, possibleMoves } from '../utils.js';
 
 let inspectionEpoch = 0;
 let pendingRead = Promise.resolve();
@@ -120,6 +120,12 @@ function durabilityInfo(item) {
   return { ratio, color };
 }
 
+function searchText(...items) {
+  return items.filter(Boolean).flatMap(item => [
+    item.id, names.name('item', item.id), ...Object.entries(item.components || {}).flat(),
+  ]).join(' ').toLowerCase();
+}
+
 function createSlotButton(slot, item, oldItem, both, keyName, detailEl, formRef) {
   const btn = document.createElement('button');
   btn.type = 'button';
@@ -135,15 +141,8 @@ function createSlotButton(slot, item, oldItem, both, keyName, detailEl, formRef)
     const labelText = names.label('item', active.id || '?');
     const count = active.count ?? active.Count ?? 1;
     btn.title = `槽位 ${slot} · ${labelText} × ${count}`;
-    btn.dataset.searchText = [
-      slot,
-      active.id,
-      names.name('item', active.id || '?'),
-      ...Object.entries(active.components || {}).flat(),
-    ]
-      .filter(Boolean)
-      .join(' ')
-      .toLowerCase();
+    btn.dataset.searchText = searchText(item, oldItem);
+    if (changed && oldItem && item) btn.title += ' · 基准 ' + names.label('item', oldItem.id);
     const src = iconSrc(active.id);
     if (src) {
       const img = document.createElement('img');
@@ -186,28 +185,22 @@ function createSlotButton(slot, item, oldItem, both, keyName, detailEl, formRef)
     }
     detailEl.replaceChildren();
     const title = document.createElement('b');
-    title.append(`槽位 ${slot} · `, resourceLabel('item', active.id || '?'), ` × ${active.count ?? active.Count ?? 1}`);
+    title.textContent = '槽位 ' + slot + (keyName === 'inventory' || keyName === 'ender' ? '' : ' · 只读');
     detailEl.append(title);
-    if (changed) {
-      detailEl.append(
-        document.createTextNode(
-          !oldItem ? ' [新增]' : !item ? ' [基准独有]' : ' [已变化]',
-        ),
-      );
-    }
-    const comps = Object.entries(active.components || {});
-    if (comps.length) {
-      const list = document.createElement('div');
-      for (const [k, v] of comps) {
-        const line = document.createElement('small');
-        line.append(resourceLabel('component', k), ' · ' + v + '  ');
-        list.append(line);
+    for (const [label, stack] of [...(both ? [['基准', oldItem]] : []), ['目标', item]]) {
+      const line = document.createElement('div');
+      line.append(label + ' · ');
+      if (stack) {
+        const content = document.createElement('span');
+        itemCell(content, stack);
+        line.append(content);
       }
-      detailEl.append(list);
+      else line.append('空');
+      detailEl.append(line);
     }
     // Bidirectional toggle with recovery form when open & source item exists
     const form = formRef.current;
-    if (form && form.open && item) {
+    if (form && form.open && item && keyName !== 'readonly' && keyName !== 'storage') {
       const cb = form.querySelector(`input[name="${keyName}"][value="${slot}"]`);
       if (cb && !cb.disabled) {
         cb.checked = !cb.checked;
@@ -216,58 +209,6 @@ function createSlotButton(slot, item, oldItem, both, keyName, detailEl, formRef)
     }
   };
   return btn;
-}
-
-function buildGridContainer(items, oldItems, both, keyName, detailEl, formRef) {
-  const wrap = document.createElement('div');
-  wrap.className = 'mc-wrap';
-  const layout = slotLayout(keyName === 'inventory' ? items : [], keyName === 'ender' ? items : []);
-  const oldLayout = slotLayout(keyName === 'inventory' ? oldItems : [], keyName === 'ender' ? oldItems : []);
-
-  const addGrid = (label, cells, oldCells, extraClass = '') => {
-    if (!cells.length) return;
-    const lbl = document.createElement('div');
-    lbl.className = 'mc-row-label';
-    lbl.textContent = label;
-    const grid = document.createElement('div');
-    grid.className = 'mc-grid' + (extraClass ? ' ' + extraClass : '');
-    cells.forEach((cell, i) => {
-      const oldCell = oldCells[i];
-      grid.append(createSlotButton(cell.slot, cell.item, oldCell?.item || null, both, keyName, detailEl, formRef));
-    });
-    wrap.append(lbl, grid);
-  };
-
-  if (keyName === 'inventory') {
-    const equip = [...layout.armor, layout.offhand];
-    const oldEquip = [...oldLayout.armor, oldLayout.offhand];
-    addGrid('装备（头盔 / 胸甲 / 护腿 / 靴）与副手', equip, oldEquip, 'mc-equip');
-    addGrid('主背包 (9–35)', layout.main, oldLayout.main);
-    addGrid('快捷栏 (0–8)', layout.hotbar, oldLayout.hotbar);
-    if (layout.extraInv.length || oldLayout.extraInv.length) {
-      const extraSlots = new Map(layout.extraInv.map((c) => [c.slot, c.item]));
-      const oldExtra = new Map(oldLayout.extraInv.map((c) => [c.slot, c.item]));
-      const ids = [...new Set([...extraSlots.keys(), ...oldExtra.keys()])].sort((a, b) => a - b);
-      addGrid(
-        '其他槽位',
-        ids.map((s) => ({ slot: s, item: extraSlots.get(s) || null })),
-        ids.map((s) => ({ slot: s, item: oldExtra.get(s) || null })),
-      );
-    }
-  } else {
-    addGrid('末影箱 (0–26)', layout.ender, oldLayout.ender);
-    if (layout.extraEnder.length || oldLayout.extraEnder.length) {
-      const extraSlots = new Map(layout.extraEnder.map((c) => [c.slot, c.item]));
-      const oldExtra = new Map(oldLayout.extraEnder.map((c) => [c.slot, c.item]));
-      const ids = [...new Set([...extraSlots.keys(), ...oldExtra.keys()])].sort((a, b) => a - b);
-      addGrid(
-        '其他槽位',
-        ids.map((s) => ({ slot: s, item: extraSlots.get(s) || null })),
-        ids.map((s) => ({ slot: s, item: oldExtra.get(s) || null })),
-      );
-    }
-  }
-  return wrap;
 }
 
 function playerTools(pane, id, ref, data, recovery, hash, formRef, playerLabel) {
@@ -388,6 +329,7 @@ function playerTools(pane, id, ref, data, recovery, hash, formRef, playerLabel) 
   const all = form.querySelector('[name=allEnder]');
   const syncSlotHighlights = () => {
     pane.querySelectorAll('.mc-slot').forEach((slotBtn) => {
+      if (!['inventory', 'ender'].includes(slotBtn.dataset.inv)) return;
       const cb = form.querySelector(
         `input[name="${slotBtn.dataset.inv}"][value="${slotBtn.dataset.slot}"]`,
       );
@@ -501,7 +443,7 @@ export function loadPlayers(ref, base) {
             const p = b.get(id);
             const old = a.get(id);
             const info = nameInfo(id);
-            const status = !base ? '' : !p ? '仅基准' : !old ? '新增' : p.hash === old.hash ? '相同' : '文件变化';
+            const status = !base ? '' : !p ? '仅基准' : !old ? '新增' : p.hash === old.hash ? '原档相同' : '文件变化';
             return `<button data-uuid="${id}" aria-pressed="${selected === id}">
               <b>${esc(info.label)}</b> ${info.badge} ${status}
               <small>${id}</small><small>${fmtTime((p || old).modified)} · ${humanBytes((p || old).size)}</small></button>`;
@@ -552,7 +494,10 @@ function profile(id, ref, file, base, old, recovery, displayLabel) {
     }
     const to = file && (await read(ref));
     if (!current()) return;
-    const from = old && (old.hash === file?.hash ? to : await read(base));
+    // External backpack contents can change even when both player blobs are identical.
+    const after = playerGroups(to || {});
+    const reusable = old?.hash === file?.hash && ![...after.values()].some(group => group.item);
+    const from = old && (reusable ? to : await read(base));
     if (!current()) return;
     const both = !!base;
     const heading = (label) => [label, ...(both ? ['基准 #' + base] : []), '目标 #' + ref];
@@ -566,30 +511,9 @@ function profile(id, ref, file, base, old, recovery, displayLabel) {
       ['等级', (p) => p?.XpLevel],
       ['乘坐实体', (p) => vehicle(p)?.id],
       ['实体位置', (p) => position(vehicle(p)?.Pos)],
+      ['总经验', (p) => p?.XpTotal],
+      ['饥饿 / 饱和', (p) => p?.foodLevel == null ? undefined : p.foodLevel + ' / ' + Number(p.foodSaturationLevel ?? 0).toFixed(1)],
     ];
-
-    function inventoryTable(key) {
-      const slots = (p) => new Map((Array.isArray(p?.[key]) ? p[key] : []).map((i) => [i.Slot, i]));
-      const a = slots(from);
-      const b = slots(to);
-      const label = (i) => i && (i.id || '?') + ' × ' + (i.count ?? i.Count ?? 1);
-      const ordered = [...new Set([...a.keys(), ...b.keys()])].sort((x, y) => x - y);
-      const rows = ordered.map((slot) => {
-        const x = a.get(slot);
-        const y = b.get(slot);
-        const changed = x?.hash !== y?.hash;
-        return row(changed && both && label(x) === label(y) ? slot + ' · 数据变化' : slot, label(x), label(y), changed);
-      });
-      if (!rows.length) return '无物品记录';
-      const host = document.createElement('div');
-      host.innerHTML = table(heading('槽位'), rows);
-      host.querySelectorAll('tbody tr').forEach((tr, index) => {
-        const slot = ordered[index];
-        if (both) itemCell(tr.cells[1], a.get(slot));
-        itemCell(tr.cells[both ? 2 : 1], b.get(slot));
-      });
-      return host.innerHTML;
-    }
 
     pane.innerHTML =
       '<b>' +
@@ -646,7 +570,7 @@ function profile(id, ref, file, base, old, recovery, displayLabel) {
     const headerBar = document.createElement('div');
     headerBar.className = 'invHeader';
     const invTitle = document.createElement('h2');
-    invTitle.textContent = '背包与末影箱';
+    invTitle.textContent = '随身物品';
     const toggleGroup = document.createElement('div');
     toggleGroup.className = 'toolGroup';
     const gridBtn = document.createElement('button');
@@ -661,7 +585,7 @@ function profile(id, ref, file, base, old, recovery, displayLabel) {
     const search = document.createElement('input');
     search.type = 'search';
     search.className = 'itemSearch';
-    search.placeholder = '筛选背包与末影箱 · 中文名、物品 ID 或组件';
+    search.placeholder = '搜索全部栏位 · 中文名、物品 ID 或组件';
     search.setAttribute('aria-label', search.placeholder);
     const searchCount = document.createElement('small');
     searchCount.className = 'muted';
@@ -670,21 +594,112 @@ function profile(id, ref, file, base, old, recovery, displayLabel) {
     const tableContainer = document.createElement('div');
     const detailEl = document.createElement('div');
     detailEl.className = 'mc-slot-detail muted';
-    detailEl.textContent = '点击任意格子查看物品详情与组件（展开下方恢复表单时点击可勾选/取消）';
+    detailEl.textContent = '点击格子查看详情。装备、饰品和精妙背包内容只读，展开恢复后可勾选物品栏与末影箱。';
     const formRef = { current: null };
 
-    const invHeading = document.createElement('h3');
-    invHeading.textContent = '背包';
-    const enderHeading = document.createElement('h3');
-    enderHeading.textContent = '末影箱';
-    gridContainer.append(
-      detailEl,
-      invHeading,
-      buildGridContainer(to?.Inventory || [], from?.Inventory || [], both, 'inventory', detailEl, formRef),
-      enderHeading,
-      buildGridContainer(to?.EnderItems || [], from?.EnderItems || [], both, 'ender', detailEl, formRef),
-    );
-    tableContainer.innerHTML = '<h3>背包</h3>' + inventoryTable('Inventory') + '<h3>末影箱</h3>' + inventoryTable('EnderItems');
+    const before = playerGroups(from || {});
+    const keys = [...new Set([...after.keys(), ...before.keys()])];
+    gridContainer.append(detailEl);
+    const sections = [];
+    const categories = new Map();
+    const tabs = document.createElement('div');
+    tabs.className = 'playerCategories';
+    let selectedCategory = '全部';
+    for (const key of keys) {
+      const a = before.get(key), b = after.get(key);
+      const group = b || a;
+      const category = key === 'gear' ? '装备' : key.startsWith('curio-') ? '饰品' :
+        group.mode === 'storage' ? '精妙背包' : key === 'ender' ? '末影箱' : '物品栏';
+      if (!categories.has(category)) categories.set(category, 0);
+      const slots = [...new Set([...(b?.items.keys() || []), ...(a?.items.keys() || [])])];
+      const grid = document.createElement('section');
+      const list = document.createElement('section');
+      const title = document.createElement('h3');
+      title.textContent = group.name;
+      if (group.item) {
+        title.append(' · ', resourceLabel('item', group.item.id), ' · ' + group.location);
+        if (a && b && a.location !== b.location) title.append('（基准 ' + a.location + '）');
+      }
+      const occupied = (g) => [...g.items.values()].filter(Boolean).length + '/' + g.items.size;
+      const count = (g) => !g ? '—' : g.warning ? '未知' : occupied(g);
+      const stats = document.createElement('small');
+      stats.className = 'muted';
+      stats.textContent = '  ' + (both ? count(a) + ' → ' : '') + count(b);
+      title.append(stats);
+      grid.append(title);
+      if (group.item?.storageId) {
+        const storage = document.createElement('small');
+        storage.className = 'muted';
+        storage.textContent = '存储 ' + group.item.storageId + ' · 相同标识指向同一份内容';
+        grid.append(storage);
+      }
+      for (const [side, g] of [['基准', a], ['目标', b]]) {
+        if (g?.warning) {
+          const msg = document.createElement('p');
+          msg.textContent = side + ' · ' + g.warning;
+          grid.append(msg);
+        }
+      }
+      for (const node of grid.children) list.append(node.cloneNode(true));
+      const cells = document.createElement('div');
+      cells.className = 'mc-grid' + (key === 'gear' ? ' mc-equip' : '');
+      grid.append(cells);
+      const rows = [];
+      const known = !a?.warning && !b?.warning;
+      for (const slot of slots) {
+        const x = a?.items.get(slot), y = b?.items.get(slot);
+        const btn = createSlotButton(slot, y, x, both && known, group.mode, detailEl, formRef);
+        if (!known) {
+          btn.onclick = () => {
+            detailEl.textContent = group.name + ' · 对比数据不完整，无法判断变化。';
+            if (y || x) detailEl.append(resourceLabel('item', (y || x).id));
+          };
+        }
+        if (key === 'hotbar' && slot === to?.SelectedItemSlot) {
+          btn.classList.add('held');
+          btn.title += ' · 当前手持';
+        }
+        btn.setAttribute('aria-label', group.name + ' · ' + btn.title);
+        if (key === 'gear') {
+          const cell = document.createElement('div');
+          cell.append(btn, slot);
+          cells.append(cell);
+        } else cells.append(btn);
+        if (x || y) rows.push({slot, x, y, changed: known && x?.hash !== y?.hash});
+      }
+      if (rows.length) {
+        list.insertAdjacentHTML('beforeend', table(heading('槽位'), rows.map(r =>
+          row(r.slot, a?.warning ? '未知' : '—', b?.warning ? '未知' : '—', r.changed))));
+        list.querySelectorAll('tbody tr').forEach((tr, i) => {
+          const {x, y} = rows[i];
+          if (both) itemCell(tr.cells[1], x);
+          itemCell(tr.cells[both ? 2 : 1], y);
+          tr.dataset.searchText = searchText(x, y);
+        });
+      }
+      categories.set(category, categories.get(category) + rows.filter(r => r.y).length);
+      sections.push({grid, list, category});
+      gridContainer.append(grid);
+      tableContainer.append(list);
+    }
+    for (const category of ['全部', '装备', '饰品', '物品栏', '精妙背包', '末影箱']) {
+      if (category !== '全部' && !categories.has(category)) continue;
+      const button = document.createElement('button');
+      button.textContent = category + (category === '全部' ? '' : ' ' + categories.get(category));
+      button.setAttribute('aria-pressed', String(selectedCategory === category));
+      button.onclick = () => {
+        selectedCategory = category;
+        for (const el of tabs.children) el.setAttribute('aria-pressed', String(el === button));
+        search.dispatchEvent(new Event('input'));
+      };
+      tabs.append(button);
+    }
+    const onlyChanges = document.createElement('input');
+    onlyChanges.type = 'checkbox';
+    const filter = document.createElement('label');
+    filter.append(onlyChanges, ' 仅变化');
+    if (both) headerBar.append(filter);
+    onlyChanges.onchange = () => search.dispatchEvent(new Event('input'));
 
     const applyMode = (m) => {
       viewMode = m;
@@ -700,29 +715,60 @@ function profile(id, ref, file, base, old, recovery, displayLabel) {
     search.oninput = () => {
       const q = search.value.trim().toLowerCase();
       let matches = 0;
-      if (viewMode === 'table') {
-        tableContainer.querySelectorAll('tr:has(.stackName)').forEach((tr) => {
-          const hit = !q || tr.textContent.toLowerCase().includes(q);
-          tr.hidden = !hit;
-          if (hit) matches++;
+      const filtering = !!q || onlyChanges.checked;
+      for (const {list, grid, category} of sections) {
+        const tableMode = viewMode === 'table';
+        const section = tableMode ? list : grid;
+        if (selectedCategory !== '全部' && selectedCategory !== category) {
+          section.hidden = true;
+          continue;
+        }
+        let hits = 0;
+        section.querySelectorAll(tableMode ? 'tbody tr' : '.mc-slot').forEach(el => {
+          const changed = el.matches('.delta, .delta-add, .delta-del, .delta-mod');
+          const hit = el.dataset.searchText && el.dataset.searchText.includes(q) && (!onlyChanges.checked || changed);
+          if (tableMode) el.hidden = filtering && !hit;
+          else el.classList.toggle('dimmed', filtering && !hit);
+          if (hit) hits++;
         });
-      } else {
-        gridContainer.querySelectorAll('.mc-slot').forEach((slotBtn) => {
-          if (!slotBtn.dataset.searchText) {
-            slotBtn.classList.toggle('dimmed', !!q);
-            return;
-          }
-          const hit = !q || slotBtn.dataset.searchText.includes(q);
-          slotBtn.classList.toggle('dimmed', !hit);
-          if (hit) matches++;
-        });
+        section.hidden = filtering && !hits && !section.querySelector('p');
+        matches += hits;
       }
-      searchCount.textContent = q ? '匹配 ' + matches + ' 个槽位' : '';
+      searchCount.textContent = filtering ? '匹配 ' + matches + ' 个槽位' : '';
     };
 
-    pane.append(headerBar, search, searchCount, gridContainer, tableContainer);
+    pane.append(headerBar, tabs, search, searchCount);
+    if (from && to) {
+      const moves = possibleMoves(before, after);
+      if (moves.length) {
+        const panel = document.createElement('details');
+        const summary = document.createElement('summary');
+        summary.textContent = '可能移动 · ' + moves.length + '（同 ID、数量一致且各侧仅一组，无法确认是同一件）';
+        panel.append(summary);
+        for (const move of moves) {
+          const line = document.createElement('div');
+          line.append(resourceLabel('item', move.id), ' · ' + move.from + ' → ' + move.to);
+          panel.append(line);
+        }
+        pane.append(panel);
+      }
+    }
+    pane.append(gridContainer, tableContainer);
     applyMode(viewMode);
 
+    if (to?.attachments?.length || from?.attachments?.length) {
+      const info = document.createElement('details');
+      const summary = document.createElement('summary');
+      summary.textContent = 'NeoForge 附件（除 Curios 外仅列名称）';
+      info.append(summary);
+      for (const [side, profile] of [['基准', from], ['目标', to]]) {
+        if (!profile?.attachments) continue;
+        const line = document.createElement('p');
+        line.textContent = side + ' · ' + profile.attachments.join(' · ');
+        info.append(line);
+      }
+      pane.append(info);
+    }
     if (to) playerTools(pane, id, ref, to, recovery, file.hash, formRef, displayLabel);
   });
 }

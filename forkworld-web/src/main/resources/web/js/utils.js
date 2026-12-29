@@ -243,3 +243,74 @@ export function decodeHash(hash) {
   }
   return out;
 }
+
+// Group by physical slot for worn items and by storage identity for portable inventories.
+export function playerGroups(profile = {}) {
+  const groups = new Map();
+  const bags = new Map();
+  const add = (key, name, slots, mode = 'readonly') => {
+    const items = new Map(slots.map(({slot, item}) => [slot, item?.id ? item : null]));
+    groups.set(key, {name, items, mode});
+    for (const [slot, item] of items) {
+      if (mode === 'storage' || !item?.id.startsWith('sophisticatedbackpacks:')) continue;
+      const location = name + ' ' + slot;
+      const id = item.storageId || 'unlinked-' + key + '-' + slot;
+      if (!bags.has(id)) bags.set(id, {item, locations: []});
+      bags.get(id).locations.push(location);
+    }
+  };
+  const indexed = (items) => items.map((item, slot) => ({slot, item}));
+  const layout = slotLayout(profile.Inventory, profile.EnderItems);
+  const gear = profile.equipment;
+  const labels = {head:'头部', chest:'胸部', legs:'腿部', feet:'脚部', offhand:'副手', body:'身体', saddle:'鞍'};
+  const legacy = [...layout.armor, layout.offhand];
+  add('gear', '装备与副手', Object.entries(labels).flatMap(([key, slot], i) => {
+    if (i >= 5 && !gear?.[key]) return [];
+    return [{slot, item: gear?.[key] ?? legacy[i]?.item}];
+  }));
+  const types = {head:'头饰', necklace:'项链', back:'背部', ring:'戒指', belt:'腰带', curio:'通用', hands:'手部',
+    bracelet:'手镯', charm:'护符', body:'身体', feet:'脚部'};
+  for (const [key, slots] of Object.entries(profile.curios || {})) {
+    const [type, cosmetic] = key.split(':');
+    add('curio-' + key, '饰品 · ' + (Object.hasOwn(types, type) ? types[type] : type) + (cosmetic ? ' · 外观' : ''), indexed(slots));
+  }
+  add('main', '主物品栏', layout.main, 'inventory');
+  add('hotbar', '快捷栏', layout.hotbar, 'inventory');
+  if (layout.extraInv.length) add('extra', '其他槽位', layout.extraInv, 'inventory');
+  add('ender', '末影箱', [...layout.ender, ...layout.extraEnder], 'ender');
+  for (const [id, {item, locations}] of bags) {
+    const bag = profile.backpacks?.[id];
+    const key = 'bag-' + id;
+    add(key, '精妙背包', indexed(bag?.inventory || []), 'storage');
+    Object.assign(groups.get(key), {item, location: locations.join('、'),
+      warning: !Array.isArray(bag?.inventory) ? profile.storageError || '无对应存储记录，内容未知' : ''});
+    if (bag?.upgrades?.length) add(key + '-upgrades', '升级槽', indexed(bag.upgrades), 'storage');
+  }
+  return groups;
+}
+
+// An item ID is not an identity. Only suggest a move for unambiguous, equal-size stacks.
+export function possibleMoves(before, after) {
+  function unique(groups) {
+    const seen = new Map();
+    for (const [key, group] of groups) {
+      for (const [slot, stack] of group.items) {
+        if (!stack) continue;
+        const id = stack.storageId || stack.id;
+        seen.set(id, seen.has(id) ? null : {
+          id: stack.id, count: stack.count ?? stack.Count ?? 1, key, slot,
+          label: (group.item?.id || group.name) + ' ' + slot,
+        });
+      }
+    }
+    return seen;
+  }
+  const target = unique(after);
+  const result = [];
+  for (const [id, a] of unique(before)) {
+    const b = target.get(id);
+    if (!a || !b || a.count !== b.count || a.id !== b.id || (a.key === b.key && a.slot === b.slot)) continue;
+    result.push({id: a.id, from: a.label, to: b.label});
+  }
+  return result;
+}
