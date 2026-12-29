@@ -36,6 +36,31 @@ class BackupPerformanceTest {
         return new AnvilRegionReader.ChunkEntry(slot, AnvilCompression.ZLIB, stamp, bytes);
     }
 
+    @Test void reuseOnlyUnchangedTerrainAcrossSnapshots(@TempDir Path tmp) throws Exception {
+        Path world = Files.createDirectory(tmp.resolve("world"));
+        Files.writeString(world.resolve("level.dat"), "test");
+        Path region = world.resolve("dimensions/minecraft/overworld/region/r.0.0.mca");
+        var options = BackupOptions.defaults("main", "test");
+        var cache = new com.forkworld.core.render.SurfaceCache(Map.of(), 8192);
+        String dim = "minecraft:overworld";
+        try (var repo = ForkWorldRepository.open(tmp.resolve("db"))) {
+            AnvilRegionWriter.writeRegion(region, Map.of(0, chunk(0, 30, 1), 1, chunk(1, 50, 1), 2, chunk(2, 30, 1)));
+            repo.backup(world, options, null, null);
+            var first = repo.readTileSurfaces("1", dim, 0, 0, cache);
+            assertEquals(3, first.size());
+            assertEquals(2L, cache.stats().get("misses"));
+            AnvilRegionWriter.writeRegion(region, Map.of(0, chunk(0, 30, 1), 1, chunk(1, 75, 2)));
+            repo.backup(world, options, null, null);
+            var second = repo.readTileSurfaces("2", dim, 0, 0, cache);
+            assertSame(first.get(0L), second.get(0L));
+            assertEquals(2, second.size());
+            assertEquals(1L, cache.stats().get("hits"));
+            assertEquals(3L, cache.stats().get("misses"));
+            repo.readTileSurfaces("2", dim, 0, 0, cache);
+            assertEquals(3L, cache.stats().get("hits"));
+        }
+    }
+
     @Test void deltaAccountingMatchesFullBackupAndFallsBackForBulkChanges(@TempDir Path tmp) throws Exception {
         Path world = Files.createDirectory(tmp.resolve("world")), file = world.resolve("level.dat");
         Path region = world.resolve("dimensions/minecraft/overworld/region/r.0.0.mca");

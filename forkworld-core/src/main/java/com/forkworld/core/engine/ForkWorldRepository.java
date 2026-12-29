@@ -6,6 +6,8 @@ import com.forkworld.core.model.BackupOptions;
 import com.forkworld.core.model.BackupResult;
 import com.forkworld.core.model.BranchInfo;
 import com.forkworld.core.model.ByteArrayKey;
+import com.forkworld.core.render.SurfaceCache;
+import com.forkworld.core.render.ChunkTopDownRenderer.ChunkPixels;
 import com.forkworld.core.model.ChunkDiffEntry;
 import com.forkworld.core.model.ChunkHistoryEntry;
 import com.forkworld.core.model.ChunkPayload;
@@ -1555,56 +1557,136 @@ public final class ForkWorldRepository implements AutoCloseable {
      */
     public Map<Long, byte[]> readTileChunkNbts(
             String snapshotRef, String dimension, int tileX, int tileZ) throws IOException {
-        SnapshotState state;
-        synchronized (this) {
-            state = tileState(resolveSnapshotInfo(snapshotRef).id(), dimension, tileX, tileZ);
-        }
-        // State is immutable after materialization. Hold a short WAL read transaction for
-        // the tile, never the writer monitor during blob reads, hashing or decompression.
-        int minCx = tileX * 16;
-        int maxCx = minCx + 15;
-        int minCz = tileZ * 16;
-        int maxCz = minCz + 15;
-        Map<Long, ChunkRef> selected = new HashMap<>();
+        var hashes = terrainHashes(resolveSnapshotInfo(snapshotRef).id(), dimension, tileX, tileZ, false);
+        return readTile(hashes, hash -> null, (hash, raw) -> raw, () -> false);
+    }
 
-        for (Map.Entry<String, Map<Integer, ChunkRef>> re : state.chunks.entrySet()) {
-            String p = re.getKey();
-            if (!dimension.equals(WorldLayoutScanner.extractDimensionLabel(p))
-                    || !"region".equals(WorldLayoutScanner.extractRegionType(p))) {
-                continue;
-            }
-            AnvilRegionReader.RegionCoords rc = AnvilRegionReader.parseRegionCoords(Path.of(p));
-            int rMinCx = rc.regionX() << 5;
-            int rMaxCx = rMinCx + 31;
-            int rMinCz = rc.regionZ() << 5;
-            int rMaxCz = rMinCz + 31;
-            if (rMaxCx < minCx || rMinCx > maxCx || rMaxCz < minCz || rMinCz > maxCz) {
-                continue;
-            }
-            for (Map.Entry<Integer, ChunkRef> ce : re.getValue().entrySet()) {
-                int cx = rc.chunkX(ce.getKey());
-                int cz = rc.chunkZ(ce.getKey());
-                if (cx >= minCx && cx <= maxCx && cz >= minCz && cz <= maxCz) {
-                    long key = ((long) cx << 32) | (cz & 0xFFFFFFFFL);
-                    selected.put(key, ce.getValue());
+    public Map<Long, ChunkPixels> readTileSurfaces(String ref, String dim, int tx, int tz,
+                                                  SurfaceCache cache) throws IOException {
+        var hashes = terrainHashes(resolveSnapshotInfo(ref).id(), dim, tx, tz, true);
+        return readSurfaces(hashes, dim.equals("minecraft:the_nether"), null, cache);
+    }
+
+    public Map<Long, ChunkPixels> readSurfaces(Map<Long, ByteArrayKey> hashes, boolean nether,
+                                              Integer ceiling, SurfaceCache cache) throws IOException {
+        return readSurfaceBatch(hashes, nether, ceiling, cache, () -> false);
+    }
+
+    public Map<Long, ChunkPixels> readSurfaceBatch(Map<Long, ByteArrayKey> hashes, boolean nether,
+            Integer ceiling, SurfaceCache cache, java.util.function.BooleanSupplier expired) throws IOException {
+        return readTile(hashes, hash -> cache.lookup(hash, nether, ceiling),
+                (hash, raw) -> cache.render(hash, nether, ceiling, raw), expired);
+    }
+
+    /** Resolve only the core and two one-chunk lighting borders. Region views are immutable. */
+    public Map<Long, ByteArrayKey> terrainHashes(long id, String dim, int tx, int tz, boolean borders) throws IOException {
+        Map<Long, ByteArrayKey> selected = new TreeMap<>();
+        int x0 = tx * 16, z0 = tz * 16;
+        for (int edge = 0; edge < (borders ? 3 : 1); edge++) {
+            if (edge > 0 && selected.isEmpty()) break;
+            int x = edge == 1 ? x0 - 1 : x0, z = edge == 2 ? z0 - 1 : z0;
+            SnapshotState state;
+            synchronized (this) { state = tileState(id, dim, x >> 4, z >> 4); }
+            for (var region : state.chunks.entrySet()) {
+                String path = region.getKey();
+                if (!dim.equals(WorldLayoutScanner.extractDimensionLabel(path))
+                        || !"region".equals(WorldLayoutScanner.extractRegionType(path))) continue;
+                var coords = AnvilRegionReader.parseRegionCoords(Path.of(path));
+                if (coords.regionX() != (x >> 5) || coords.regionZ() != (z >> 5)) continue;
+                for (int cz = z; cz < z + (edge == 2 ? 1 : 16); cz++) {
+                    for (int cx = x; cx < x + (edge == 1 ? 1 : 16); cx++) {
+                        var ref = region.getValue().get(AnvilRegionReader.slotIndex(cx, cz));
+                        if (ref != null) selected.put(((long) cx << 32) | (cz & 0xffffffffL), ref.hash());
+                    }
                 }
             }
         }
-        if (selected.isEmpty()) return Map.of();
+        return selected;
+    }
+
+    public record TerrainTile(String dimension, int x, int z) {}
+
+    /** A checkpoint includes all tiles. A delta also invalidates east/south dependent shadows. */
+    public Set<TerrainTile> changedTerrainTiles(long id) throws IOException {
+        Set<TerrainTile> result = new java.util.LinkedHashSet<>();
         String url = "jdbc:sqlite:" + dbPath().toUri().toASCIIString() + "?mode=ro";
-        try (Connection reader = java.sql.DriverManager.getConnection(url)) {
-            reader.setAutoCommit(false);
-            try (PreparedStatement query = reader.prepareStatement("SELECT raw_size,codec,data FROM blobs WHERE hash=?")) {
-                Map<Long, byte[]> result = new HashMap<>();
-                var ordered = new ArrayList<>(selected.entrySet());
-                ordered.sort(java.util.Comparator.comparing(entry -> entry.getValue().hash()));
-                for (var entry : ordered) {
-                    result.put(entry.getKey(), readVerifiedBlob(query, entry.getValue()));
+        try (var reader = java.sql.DriverManager.getConnection(url);
+             var statement = reader.prepareStatement("SELECT region_path,slot_index FROM chunk_deltas WHERE snapshot_id=?")) {
+            statement.setLong(1, id);
+            try (var rows = statement.executeQuery()) {
+                String path = null, dim = null;
+                AnvilRegionReader.RegionCoords region = null;
+                while (rows.next()) {
+                    if (Thread.currentThread().isInterrupted()) throw new IOException("Terrain warmup cancelled");
+                    String next = rows.getString(1);
+                    if (!next.equals(path)) {
+                        path = next;
+                        region = "region".equals(WorldLayoutScanner.extractRegionType(path))
+                                ? AnvilRegionReader.parseRegionCoords(Path.of(path)) : null;
+                        dim = WorldLayoutScanner.extractDimensionLabel(path);
+                    }
+                    if (region == null) continue;
+                    int slot = rows.getInt(2), x = region.chunkX(slot), z = region.chunkZ(slot);
+                    result.add(new TerrainTile(dim, x >> 4, z >> 4));
+                    if ((x & 15) == 15) result.add(new TerrainTile(dim, (x >> 4) + 1, z >> 4));
+                    if ((z & 15) == 15) result.add(new TerrainTile(dim, x >> 4, (z >> 4) + 1));
                 }
-                return result;
             }
+            return result;
+        } catch (SQLException e) {
+            throw new IOException("Cannot read changed terrain", e);
+        }
+    }
+
+    private <T> Map<Long, T> readTile(Map<Long, ByteArrayKey> selected,
+            java.util.function.Function<ByteArrayKey, T> lookup,
+            java.util.function.BiFunction<ByteArrayKey, byte[], T> decode,
+            java.util.function.BooleanSupplier expired) throws IOException {
+        Map<ByteArrayKey, List<Long>> positions = new LinkedHashMap<>();
+        selected.forEach((pos, ref) -> positions.computeIfAbsent(ref, k -> new ArrayList<>()).add(pos));
+        Map<Long, T> result = new HashMap<>();
+        var iterator = positions.entrySet().iterator();
+        // Keep one read-only connection per request and no live JDBC state between HTTP batches.
+        Connection reader = null;
+        try {
+            while (iterator.hasNext()) {
+                List<ByteArrayKey> missing = new ArrayList<>(32);
+                for (int i = 0; i < 32 && iterator.hasNext(); i++) {
+                    var entry = iterator.next();
+                    T hit = lookup.apply(entry.getKey());
+                    if (hit == null) missing.add(entry.getKey());
+                    else for (long key : entry.getValue()) result.put(key, hit);
+                }
+                if (!missing.isEmpty()) {
+                    if (reader == null) {
+                        String url = "jdbc:sqlite:" + dbPath().toUri().toASCIIString() + "?mode=ro";
+                        reader = java.sql.DriverManager.getConnection(url);
+                        reader.setAutoCommit(false);
+                    }
+                    String sql = "SELECT hash,raw_size,codec,data FROM blobs WHERE hash IN ("
+                            + String.join(",", Collections.nCopies(missing.size(), "?")) + ")";
+                    try (PreparedStatement query = reader.prepareStatement(sql)) {
+                        for (int i = 0; i < missing.size(); i++) query.setBytes(i + 1, missing.get(i).bytes());
+                        try (var rows = query.executeQuery()) {
+                            int count = 0;
+                            while (rows.next()) {
+                                var hash = new ByteArrayKey(rows.getBytes(1));
+                                byte[] raw = SqliteBlobStore.decodeAndVerify(hash, rows.getInt(2), rows.getInt(3), rows.getBytes(4));
+                                T value = decode.apply(hash, raw);
+                                for (long key : positions.get(hash)) result.put(key, value);
+                                count++;
+                            }
+                            if (count != missing.size()) throw new IOException("Missing terrain blob, reload snapshot");
+                        }
+                    }
+                }
+                if (expired.getAsBoolean()) break;
+            }
+            return result;
         } catch (SQLException e) {
             throw new IOException("Cannot read terrain tile", e);
+        } finally {
+            if (reader != null) try { reader.close(); } catch (SQLException ignored) {}
         }
     }
 
