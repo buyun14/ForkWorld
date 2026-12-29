@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="auto">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
@@ -7,7 +7,8 @@
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
-    <nav>
+    <div id="navBackdrop" hidden></div>
+    <nav id="sidebar">
       <strong
         ><svg viewBox="0 0 32 32" width="30">
           <path fill="#6956ea" d="M16 0 31 8 16 16 1 8Z" />
@@ -16,12 +17,12 @@
         >ForkWorld</strong
       >
       <small>工作空间</small>
-      <button data-page="home" class="active" data-icon="grid">概览</button>
-      <button data-page="snaps" data-icon="stack">快照</button>
-      <button data-page="map" data-icon="map">地图与区块</button>
-      <button data-page="players" data-icon="person">玩家数据</button>
-      <button data-page="environment" data-icon="cube">模组环境</button>
-      <button data-page="tasks" data-icon="list">任务中心 <b id="running"></b></button>
+      <button data-page="home" class="active" data-icon="grid"><span>概览</span></button>
+      <button data-page="snaps" data-icon="stack"><span>快照</span></button>
+      <button data-page="map" data-icon="map"><span>地图与区块</span></button>
+      <button data-page="players" data-icon="person"><span>玩家数据</span></button>
+      <button data-page="environment" data-icon="cube"><span>模组环境</span></button>
+      <button data-page="tasks" data-icon="list"><span>任务中心</span> <b id="running"></b></button>
       <footer>
         <div id="modeBadge">连接中…</div>
         ForkWorld　0.5.0
@@ -29,15 +30,18 @@
     </nav>
     <main>
       <header>
-        <span>工作空间　/　<b id="title">概览</b></span
-        ><span class="grow"></span>
+        <button id="navToggle" type="button" aria-label="切换导航" title="切换导航" data-icon="menu"></button>
+        <span class="crumb">工作空间　/　<b id="title">概览</b></span>
+        <span class="grow"></span>
         <button id="taskStatus" data-page="tasks" hidden></button>
+        <button id="btnShareLink" type="button" title="复制当前视角链接" data-icon="link" hidden>分享</button>
+        <button id="themeToggle" type="button" title="切换主题" data-icon="theme">自动</button>
         <details id="nameSettings">
           <summary>中文名称</summary>
           <article>
             <b>名称与图标</b>
-            <p>已内置常用中文名。导入模组的 zh_cn.json 或 ForkWorld 图鉴可补充名称。文件只在浏览器中读取。</p>
-            <label><input id="rememberNames" type="checkbox" /> 在本机记住名称，图标仅本次有效</label>
+            <p>已内置常用中文名。导入模组的 zh_cn.json 或 ForkWorld 图鉴可补充名称。文件只在浏览器中读取，名称与图标自动保存在本机 IndexedDB。</p>
+            <label><input id="rememberNames" type="checkbox" /> 在本机记住名称与图标</label>
             <p id="catalogCount" aria-live="polite"></p>
             <button id="loadCatalog" class="primary">导入语言包或图鉴</button>
             <input type="file" id="catalog" accept=".json" multiple hidden />
@@ -50,6 +54,7 @@
       <div id="error" role="alert" hidden></div>
       <section id="home">
         <h1>仓库概览 <button id="policyToggle" hidden aria-expanded="false" aria-controls="backupPolicy">备份策略</button></h1>
+        <div id="liveBar" class="liveBar" hidden></div>
         <form id="backupPolicy" hidden>
           <h2>自动备份与维护 <small id="policyState" aria-live="polite"></small></h2>
           <div class="policyGrid">
@@ -68,6 +73,7 @@
             <label>天 <input type="number" name="daily" min="0" max="365" required /></label>
             <label>周 <input type="number" name="weekly" min="0" max="104" required /></label>
           </div>
+          <p id="policyPreview" class="policyPreview" aria-live="polite"></p>
           <p id="policyNotice" class="muted"></p>
           <p class="muted">离线备份独立于定时开关。减少主线程读盘时只同步预读 level.dat 和活跃玩家原档，其他文件由后台读取，时间点可能稍晚。已开始的单次裁剪或回收不会中途终止。</p>
           <div class="row">
@@ -76,9 +82,20 @@
           </div>
         </form>
         <div id="topStats" class="metrics">正在读取仓库…</div>
+        <article id="pendingOpsCard" class="pendingCard" hidden>
+          <h2>待执行停服队列 <small id="pendingOpsCount"></small></h2>
+          <div id="pendingOpsList"></div>
+        </article>
         <div class="columns">
           <article>
-            <h2>区块数量趋势 <small id="trendHint"></small></h2>
+            <h2>
+              <span>快照趋势 <small id="trendHint"></small></span>
+              <select id="trendMetric" aria-label="趋势指标">
+                <option value="chunks">区块数</option>
+                <option value="bytes">逻辑体积</option>
+                <option value="delta">单次增量</option>
+              </select>
+            </h2>
             <div id="trend"></div>
           </article>
           <article class="operations">
@@ -86,6 +103,10 @@
             <button id="btnVerify" class="job" data-icon="shield">完整性校验</button>
             <button id="btnGc" class="job" data-icon="bin">回收孤立对象</button>
             <div id="storage"></div>
+            <details id="perfDetails" class="perfDetails" hidden>
+              <summary>Web 性能与缓存</summary>
+              <div id="perfStats" class="muted"></div>
+            </details>
           </article>
         </div>
         <article>
@@ -97,7 +118,18 @@
         <h1>快照 <small id="snapCountLabel"></small><button id="btnNewBranch">＋ 新建分支</button></h1>
         <div class="row" id="branchList"></div>
         <div class="row" id="tagList"></div>
-        <article><div id="snapshotList"></div></article>
+        <div class="snapToolbar">
+          <input type="search" id="snapSearch" aria-label="搜索快照" placeholder="搜索 #ID、备注、分支、指纹或标签" />
+          <select id="snapTriggerFilter" aria-label="按触发方式筛选">
+            <option value="">全部触发方式</option>
+          </select>
+          <label class="inlineToggle"><input type="checkbox" id="gfsPreviewToggle" /> 保留策略预演</label>
+          <span id="gfsSummary" class="muted"></span>
+        </div>
+        <article>
+          <div id="snapshotList"></div>
+          <div class="loadMoreWrap"><button id="loadMoreSnaps" type="button" hidden>加载更多快照</button></div>
+        </article>
       </section>
       <section id="players" hidden>
         <h1>玩家数据</h1>
@@ -108,7 +140,7 @@
         <p id="recoveryStatus" class="muted"></p>
         <div class="roster">
           <article>
-            <input type="search" id="playerSearch" aria-label="搜索玩家" placeholder="搜索 UUID 或当前在线名" />
+            <input type="search" id="playerSearch" aria-label="搜索玩家" placeholder="搜索 UUID、在线名或缓存名" />
             <p id="playerCount" class="muted"></p>
             <div id="playerList"></div>
           </article>
@@ -123,6 +155,7 @@
         </div>
         <article>
           <div id="envSummary" aria-live="polite"></div>
+          <div id="envChips" class="row envChips"></div>
           <div class="inspectBar">
             <input type="search" id="modSearch" aria-label="搜索模组" placeholder="搜索模组 ID 或版本" />
             <select id="modFilter" aria-label="筛选变化">
@@ -144,6 +177,16 @@
           <form id="locate">
             <input id="coords" placeholder="方块坐标 X Y Z" aria-label="方块坐标" /><button>定位</button>
           </form>
+          <div class="toolGroup" role="group" aria-label="鼠标操作">
+            <button type="button" id="toolPan" class="active" title="拖动平移 (V)">平移</button>
+            <button type="button" id="toolSelect" title="拖动框选 (S)">框选</button>
+          </div>
+          <div class="toolGroup" role="group" aria-label="缩放">
+            <button type="button" id="zoomOut" title="缩小 (-)">－</button>
+            <button type="button" id="zoomIn" title="放大 (+)">＋</button>
+          </div>
+          <button type="button" id="gridToggle" title="切换区块与 Region 网格">网格</button>
+          <button type="button" id="terrainDiffToggle" title="在真实地形上叠加 A→B 变化标记" hidden>变更叠加</button>
           <div id="viewModeGroup">
             <button data-mode="overview" class="active">概览</button><button data-mode="heatmap">热力</button
             ><button data-mode="terrain">地形</button><button data-mode="split">分屏</button
@@ -157,8 +200,15 @@
             <canvas id="mapCanvas"></canvas>
             <div id="mapLoading" hidden></div>
             <div id="hudLegend"></div>
+            <div id="trailBanner" hidden>
+              <span id="trailBannerText"></span>
+              <button type="button" id="clearTrail">清除轨迹</button>
+            </div>
             <div id="hudCoords">拖动平移 · 滚轮缩放 · Shift 拖动框选</div>
-            <input id="divider" aria-label="滑动对比" type="range" min="2" max="98" hidden />
+            <div id="swipeHandle" role="separator" aria-orientation="vertical" aria-label="滑动对比分割线" tabindex="0" hidden>
+              <span>⇄</span>
+            </div>
+            <input id="divider" class="srOnly" aria-label="滑动对比" type="range" min="2" max="98" value="50" hidden />
           </div>
           <aside id="panel">
             <h2>区块检查器</h2>
@@ -188,6 +238,7 @@
               <summary>版本差异</summary>
               <button id="diffBtn">读取全维度与模组差异</button>
               <p id="diffSummary"></p>
+              <div id="diffFiles" hidden></div>
             </details>
             <details id="zones">
               <summary>Atlas · 区域管理</summary>
@@ -236,8 +287,19 @@
         </div>
       </form>
     </dialog>
+    <dialog id="loginModal">
+      <form id="loginForm">
+        <h2>验证访问令牌</h2>
+        <p class="muted">请输入 ForkWorld Web 访问令牌（可在游戏内使用 <code>/forkworld web token</code> 查看）。</p>
+        <input id="loginTokenInput" type="password" autocomplete="current-password" placeholder="粘贴访问令牌" required />
+        <p id="loginError" role="alert" class="failed"></p>
+        <div class="row">
+          <button id="loginSubmit" class="primary" type="submit">进入工作区</button>
+        </div>
+      </form>
+    </dialog>
     <div id="toast" role="status" hidden></div>
     <script src="/names.js"></script>
-    <script src="/app.js"></script>
+    <script type="module" src="/js/main.js"></script>
   </body>
 </html>

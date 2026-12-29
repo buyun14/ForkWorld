@@ -97,3 +97,4 @@ const ForkWorldNames = (() => {
   }
   return {name, label, ingest, exportNames, clear: () => imported.clear(), count: () => imported.size};
 })();
+if (typeof globalThis !== 'undefined') globalThis.ForkWorldNames = ForkWorldNames;
