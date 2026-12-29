@@ -63,6 +63,7 @@ export function frameKey() {
 
 export function updateMapControls() {
   $('restore').disabled = isBusy() || !ready || !state.selectedRect || !$('source').value;
+  $('diskPreview').disabled = checkingDisk || isBusy() || !ready || !state.selectedRect;
   $('reset').disabled = isBusy() || !ready || !state.selectedRect;
   $('atlasCompare').disabled = isBusy() || !ready || !state.refB;
   $('atlasSave').disabled = !ready || !state.selectedRect || isSavingRule();
@@ -909,6 +910,63 @@ async function inspectSelection(rect) {
   }
 }
 
+let checkingDisk = false;
+const diskPost = data => post('/api/cleanup',data,{'X-ForkWorld-Cleanup':'1'});
+export function showDisk(status) {
+  const pending = status?.selection;
+  $('diskHint').textContent = !status ? '离线 Web 需指定 --cleanup-world，在线服需配置可用的保护目录。' :
+    status.online ? '仅预约本次进程正常停服后执行。24 小时内有效，不会自动停服。' :
+    '直接操作指定的停服世界。只读当前磁盘文件头估算，与所选历史快照无关。';
+  $('diskOptions').hidden = !status || !!pending;
+  $('diskCancel').hidden = !pending;
+  $('diskState').textContent = (status?.phase || '') + (pending ?
+    (status.release ? ' · 成功后永久删除原档' : ' · 保留原档') + ' · ' + dimensionLabel(pending.dim) + ' (' + [pending.x1,pending.z1] + ') → (' + [pending.x2,pending.z2] + ') · ' +
+    fmtTime(status.expires) + ' 前有效' : '');
+  if (pending) $('diskSection').open = true;
+  $('diskCancel').onclick = async () => {
+    try {
+      await diskPost({cancel:status.id});
+      showDisk(await api('/api/cleanup'));
+    } catch (e) { fail(e); }
+  };
+}
+
+function diskSelection() {
+  return {dim:state.dim, ...state.selectedRect, entities:$('diskEntities').checked,
+    poi:$('diskPoi').checked, delayMs:Number($('diskDelay').value), release:$('diskRelease').checked};
+}
+async function previewDisk() {
+  if (checkingDisk || isBusy() || !ready || !state.selectedRect) return;
+  checkingDisk = true;
+  updateMapControls();
+  const spec = diskSelection();
+  const unchanged = () => state.page === 'map' && ready && JSON.stringify(diskSelection()) === JSON.stringify(spec);
+  $('diskState').textContent = '正在核对区域文件头和保护范围…';
+  try {
+    const p = await diskPost(spec);
+    if (!unchanged()) throw Error('选区或清理选项变化，请重新预览');
+    const summary = '地形 ' + p.terrain + ' · 实体区块 ' + p.entities + ' · POI 区块 ' + p.poi +
+      '\n删除文件 ' + p.removed + ' · 整理 ' + (p.files-p.removed) + ' · 世界预计缩小 ' + humanBytes(p.saved);
+    $('diskState').textContent = summary;
+    const phrase = spec.release ? '永久清理' : '清理';
+    showConfirmModal(p.online ? '预约停服后清理' : '清理停服世界',
+      [p.world, dimensionLabel(spec.dim) + ' (' + [spec.x1,spec.z1] + ') → (' + [spec.x2,spec.z2] + ')',
+        summary, '原档暂存 ' + humanBytes(p.original) + ' · ' + p.backups,
+        spec.release ? '成功后永久删除此次暂存的原档！预计净释放约 ' + humanBytes(p.saved) + '。请先核实独立备份。' :
+        p.external ? '备份位于其他文件系统，请确认底层磁盘容量。' :
+          '同盘保留原档，当前净释放为零，额外占用约 ' + humanBytes(p.staged) + '。移走备份后才能释放空间。',
+        '选区内未记录的建筑也会删除。不会主动生成新区块。历史快照不变。',
+        '预览有效期 90 秒。输入「' + phrase + '」确认。'].join('\n'),
+      async word => {
+        if (word !== phrase) throw Error('确认文字不匹配，请重新预览');
+        if (!unchanged()) throw Error('选区或选项已变更');
+        await submit('cleanup',{confirmToken:p.token,phrase:word});
+        $('diskRelease').checked = false;
+      },p.online ? '预约清理' : '暂存并清理',[phrase],true);
+  } catch (e) { $('diskState').textContent = e.message; }
+  finally { checkingDisk = false; updateMapControls(); }
+}
+
 async function previewHotOp(action) {
   const rect = state.selectedRect;
   const ref = $('source').value;
@@ -921,16 +979,18 @@ async function previewHotOp(action) {
   try {
     const pv = await post('/api/actions/chunk-' + action, { ref, dim, ...rect });
     if (epoch !== lastPreview || state.page !== 'map') return;
-    const isReset = action === 'reset';
+    const isReset = action !== 'restore', immediate = action === 'regenerate';
     const n = pv.totalChunks - pv.missing.length;
     missing = pv.missing;
     draw();
     const summary = isReset
-      ? '删除并重新生成 ' + n + ' 个区块，已加载区块可能延迟处理。'
+      ? immediate
+          ? '删除 ' + n + ' 个地形区块后依次请求生成。可能连带加载邻区，耗时较长。失败后部分地形可能留待下次加载。'
+          : '删除 ' + n + ' 个地形区块，下次加载时生成。已加载区块排队至停服处理。'
       : '已选 ' + pv.totalChunks + ' · 可恢复 ' + n + ' · 缺失 ' + missing.length + '\n红色标记为缺失区块，保留原状。';
     $('missing').textContent = summary;
     showConfirmModal(
-      isReset ? '重置在线区块' : '从 #' + pv.resolvedRef + ' 恢复到在线世界',
+      isReset ? (immediate ? '立即生成地形' : '按需重置地形') : '从 #' + pv.resolvedRef + ' 恢复到在线世界',
       dimensionLabel(dim) +
         ' · (' + [pv.x1, pv.z1] + ') → (' + [pv.x2, pv.z2] + ')\n' +
         summary +
@@ -945,7 +1005,7 @@ async function previewHotOp(action) {
             await submit(action, { confirmToken: pv.token });
           }
         : null,
-      (isReset ? '重置 ' : '恢复 ') + n + ' 个区块',
+      (isReset ? (immediate ? '立即生成 ' : '按需重置 ') : '恢复 ') + n + ' 个区块',
       [],
       true,
     );
@@ -1095,7 +1155,9 @@ export function initMapEvents() {
     updateMapControls();
   };
   $('restore').onclick = () => previewHotOp('restore');
-  $('reset').onclick = () => previewHotOp('reset');
+  $('reset').onclick = () => previewHotOp($('resetTiming').value);
+  $('resetTiming').onchange = invalidate;
+  $('diskPreview').onclick = previewDisk;
 
   // Canvas interactions
   let moved = false;

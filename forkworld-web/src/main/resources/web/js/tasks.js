@@ -16,7 +16,9 @@ export const labels = {
   atlas: '导出清理副本',
   compare: 'Atlas 分析',
   restore: '恢复区块',
-  reset: '重置区块',
+  reset: '按需重置',
+  regenerate: '立即生成',
+  cleanup: '空间清理',
   assets: '扫描模组资源',
 };
 
@@ -153,7 +155,7 @@ export async function poll() {
         if (t.action === 'assets' && !t.error) {
           hooks.onAssetsUpdated?.();
           hooks.onRefresh();
-        } else if (t.result?.snapshotId || t.action === 'gc' || ['reset', 'restore', 'hot'].includes(t.action)) {
+        } else if (t.result?.snapshotId || t.action === 'gc' || ['reset', 'regenerate', 'cleanup', 'restore', 'hot'].includes(t.action)) {
           hooks.onRefresh();
         }
         if (t.action === 'compare' && !t.error) hooks.onAnalysis(t).catch(fail);

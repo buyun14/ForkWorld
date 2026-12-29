@@ -32,6 +32,8 @@ public final class ForkWorldConfig {
     public static final ModConfigSpec.ConfigValue<String> WEB_TOKEN;
 
     // Hot chunk operations
+    public static final ModConfigSpec.ConfigValue<String> CLEANUP_BACKUPS;
+    public static final ModConfigSpec.IntValue MAX_REGENERATE;
     public static final ModConfigSpec.BooleanValue HOT_OP_AUTO_BACKUP;
     public static final ModConfigSpec.BooleanValue ATLAS_AUTO_EXPORT;
     public static final ModConfigSpec.IntValue MAX_HOT_CHUNKS_PER_OP;
@@ -121,6 +123,10 @@ public final class ForkWorldConfig {
         b.pop();
 
         b.push("hot_ops");
+        CLEANUP_BACKUPS = b.comment("Original Anvil files retained after offline cleanup. Use another disk for net space savings.")
+                .define("cleanupBackups", "forkworld/region-backups");
+        MAX_REGENERATE = b.comment("Maximum number of unloaded chunks regenerated immediately per request.")
+                .defineInRange("maxImmediateGeneration", 4, 1, 32);
         HOT_OP_AUTO_BACKUP = b
                 .comment("Automatically create a safety snapshot before hot chunk restore/reset. Set false for maximum speed (evacuation and confirmation remain enforced).")
                 .define("hotOpAutoBackup", true);

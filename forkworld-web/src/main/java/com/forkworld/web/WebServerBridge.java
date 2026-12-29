@@ -68,4 +68,9 @@ public interface WebServerBridge {
     HotOpPreview previewChunkReset(String dimension, int x1, int z1, int x2, int z2);
 
     HotOpResult executeChunkReset(String confirmToken);
+
+    default HotOpPreview previewRegenerate(String dimension,int x1,int z1,int x2,int z2) {
+        throw new UnsupportedOperationException();
+    }
+    default HotOpResult executeRegenerate(String token) { throw new UnsupportedOperationException(); }
 }

@@ -66,7 +66,7 @@ public final class AnvilRegionWriter {
                     ByteBuffer stub = ByteBuffer.allocate(SECTOR_BYTES);
                     stub.putInt(1); // length = 1 (codec byte only)
                     stub.put((byte) (codec | AnvilCompression.EXTERNAL_FLAG));
-                    stub.flip();
+                    stub.position(SECTOR_BYTES).flip();
                     writeFully(ch, (long) currentSector * SECTOR_BYTES, stub);
                 } else {
                     sectorCount = (recordLen + SECTOR_BYTES - 1) / SECTOR_BYTES;

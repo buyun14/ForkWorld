@@ -243,7 +243,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
     private final WebTasks tasks;
 
     private void submit(HttpExchange ex, String action, JsonObject body) throws IOException {
-        if (List.of("backup","restore","reset").contains(action) && (bridge == null || !bridge.isOnlineServer()))
+        if (List.of("backup","restore","reset","regenerate").contains(action) && (bridge == null || !bridge.isOnlineServer()))
             throw new IllegalArgumentException("Live server required");
         String message = body.has("message") ? body.get("message").getAsString() : "web-ui";
         boolean full = body.has("full") && body.get("full").getAsBoolean();
@@ -281,10 +281,20 @@ public final class ForkWorldWebServer implements AutoCloseable {
                     return Map.of("path",target.toString(),"retained",copy.restoredChunks());
                 };
             }
-            case "restore", "reset" -> {
+            case "cleanup" -> {
+                if (cleanup == null) throw new IllegalArgumentException("未指定清理世界");
+                String token = body.get("confirmToken").getAsString();
+                String phrase = body.has("phrase") ? body.get("phrase").getAsString() : "";
+                yield () -> cleanup.confirm(token,phrase);
+            }
+            case "restore", "reset", "regenerate" -> {
                 String token = body.get("confirmToken").getAsString();
                 yield () -> {
-                    var result = action.equals("restore") ? bridge.executeChunkRestore(token) : bridge.executeChunkReset(token);
+                    var result = switch (action) {
+                        case "restore" -> bridge.executeChunkRestore(token);
+                        case "regenerate" -> bridge.executeRegenerate(token);
+                        default -> bridge.executeChunkReset(token);
+                    };
                     if (!result.ok()) throw new IOException(result.message());
                     responses.clear();
                     return result;
@@ -310,6 +320,42 @@ public final class ForkWorldWebServer implements AutoCloseable {
         } catch (IllegalStateException busy) {
             sendJson(ex,409,Map.of("error",busy.getMessage()));
         }
+    }
+
+    private CleanupManager cleanup;
+
+    public void enableCleanup(CleanupManager manager) { cleanup = manager; }
+
+    private void cleanupRequest(HttpExchange ex, String method) throws IOException {
+        if (cleanup == null) throw new IllegalArgumentException("未指定清理世界");
+        if (method.equals("GET")) {
+            sendJson(ex,200,cleanup.status());
+            return;
+        }
+        if (!method.equals("POST") || !"1".equals(ex.getRequestHeaders().getFirst("X-ForkWorld-Cleanup")))
+            throw new IllegalArgumentException("缺少清理操作标识");
+        JsonObject body = readJsonBody(ex);
+        if (body.has("cancel")) {
+            cleanup.cancel(body.get("cancel").getAsString());
+            sendJson(ex,200,Map.of("cancelled",true));
+            return;
+        }
+        for (String key : List.of("dim","x1","z1","x2","z2","entities","poi","delayMs"))
+            if (!body.has(key) || !body.get(key).isJsonPrimitive()) throw new IllegalArgumentException("缺少参数 " + key);
+        if (bridge != null && Boolean.TRUE.equals(bridge.getLiveServerStatus().get("busy"))) {
+            sendJson(ex,409,Map.of("error","备份运行中，请稍后再预览"));
+            return;
+        }
+        if (!inspection.tryAcquire()) {
+            sendJson(ex,429,Map.of("error","正在检查其他数据"));
+            return;
+        }
+        Object result;
+        try {
+            result = cleanup.preview(GSON.fromJson(body,com.forkworld.core.anvil.RegionCleanup.Selection.class),
+                    body.has("release") && body.get("release").getAsBoolean());
+        } finally { inspection.release(); }
+        sendJson(ex,200,result);
     }
 
     private PlayerRecovery recovery;
@@ -391,6 +437,10 @@ public final class ForkWorldWebServer implements AutoCloseable {
     }
 
     private void handleApi(HttpExchange ex, String method, String path, Map<String, String> q) throws IOException {
+        if (path.equals("/api/cleanup")) {
+            cleanupRequest(ex,method);
+            return;
+        }
         if (method.equals("POST") && path.equals("/api/players/recover")) {
             recover(ex);
             return;
@@ -559,6 +609,7 @@ public final class ForkWorldWebServer implements AutoCloseable {
         if ("GET".equals(method) && path.equals("/api/status")) {
             RepositoryStats stats = repository.stats();
             Map<String, Object> out = new LinkedHashMap<>();
+            if (cleanup != null) out.put("cleanup",cleanup.status());
             out.put("onlineServer", bridge != null && bridge.isOnlineServer());
             out.put("repoPath", repository.dbPath().toString());
             out.put("stats", stats);
@@ -814,6 +865,15 @@ public final class ForkWorldWebServer implements AutoCloseable {
                 );
                 sendJson(ex, 200, preview);
             }
+            return;
+        }
+
+        if ("POST".equals(method) && path.equals("/api/actions/chunk-regenerate")) {
+            if (bridge == null || !bridge.isOnlineServer()) throw new IllegalArgumentException("需要在线服务端");
+            var body = readJsonBody(ex);
+            sendJson(ex,200,bridge.previewRegenerate(body.get("dim").getAsString(),
+                    body.get("x1").getAsInt(),body.get("z1").getAsInt(),
+                    body.get("x2").getAsInt(),body.get("z2").getAsInt()));
             return;
         }
 

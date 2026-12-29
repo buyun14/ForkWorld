@@ -31,6 +31,8 @@ public final class ForkWorldMod {
         container.registerConfig(ModConfig.Type.LOCAL, ForkWorldConfig.SPEC);
 
         NeoForge.EVENT_BUS.addListener(this::onRegisterCommands);
+        NeoForge.EVENT_BUS.addListener(this::beforeWorldLoad);
+        NeoForge.EVENT_BUS.addListener(this::afterWorldClose);
         NeoForge.EVENT_BUS.addListener(this::onServerStarting);
         NeoForge.EVENT_BUS.addListener(this::onServerStopping);
         NeoForge.EVENT_BUS.addListener(this::onServerTickPost);
@@ -54,6 +56,19 @@ public final class ForkWorldMod {
 
     private void onRegisterCommands(RegisterCommandsEvent event) {
         ForkWorldCommand.register(event.getDispatcher(), coordinator);
+    }
+
+    private void beforeWorldLoad(net.neoforged.neoforge.event.server.ServerAboutToStartEvent event) {
+        try {
+            var world = event.getServer().getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT);
+            com.forkworld.core.anvil.RegionCleanup.recoverInterrupted(world);
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("Cannot recover interrupted ForkWorld cleanup", e);
+        }
+    }
+
+    private void afterWorldClose(net.neoforged.neoforge.event.server.ServerStoppedEvent event) {
+        coordinator.afterStop();
     }
 
     private void onServerStarting(ServerStartingEvent event) {

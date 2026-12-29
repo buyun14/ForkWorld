@@ -75,6 +75,7 @@ public final class OnlineBackupCoordinator {
     private PlayerRecovery playerRecovery;
     private com.forkworld.core.render.ModAssetCache assetCache;
     private volatile boolean assetScanDue;
+    private com.forkworld.web.CleanupManager cleanup;
     private long tickCounter = 0;
     private ExitBackup exits = new ExitBackup();
     private volatile boolean empty, stopping, maintenanceDue, gcDue;
@@ -114,6 +115,13 @@ public final class OnlineBackupCoordinator {
             LOGGER.info("ForkWorld initialized: world={}, repo={}, branch={}, hasBaseline={}, mixinTracking={}",
                     worldDir, repoPath, activeBranch.get(), hasBase, DirtyRegionTracker.getInstance().isEnabled());
 
+            cleanup = null;
+            try {
+                cleanup = new com.forkworld.web.CleanupManager(repository,worldDir,
+                        serverRoot.resolve(ForkWorldConfig.CLEANUP_BACKUPS.get()).normalize(),true);
+            } catch (IOException e) {
+                LOGGER.warn("Region cleanup unavailable: {}",e.getMessage());
+            }
             playerRecovery = null;
             try {
                 playerRecovery = new PlayerRecovery(repoPath, worldDir, ModEnvironmentCollector.collect());
@@ -224,6 +232,18 @@ public final class OnlineBackupCoordinator {
             }
 
             @Override
+            public HotOpPreview previewRegenerate(String dim,int x1,int z1,int x2,int z2) {
+                try { return hotChunkService.previewRegenerate(server,dim,x1,z1,x2,z2); }
+                catch (IOException e) { throw new IllegalArgumentException(e.getMessage(),e); }
+            }
+
+            @Override
+            public HotOpResult executeRegenerate(String token) {
+                try { return hotChunkService.executeByToken(server,token,"regenerate"); }
+                catch (Exception e) { throw new IllegalStateException(e.getMessage(),e); }
+            }
+
+            @Override
             public HotOpResult executeChunkReset(String confirmToken) {
                 try {
                     return hotChunkService.executeByToken(server, confirmToken, "reset");
@@ -238,6 +258,7 @@ public final class OnlineBackupCoordinator {
                 ForkWorldConfig.WEB_PORT.get(),
                 tok, webTasks
         );
+        webServer.enableCleanup(cleanup);
         webServer.enablePlayerRecovery(playerRecovery);
         webServer.attachAssetCache(assetCache);
         webServer.configureCache(ForkWorldConfig.WEB_CACHE_MIB.get());
@@ -338,6 +359,21 @@ public final class OnlineBackupCoordinator {
             }
             worker = null;
         }
+        if (cleanup != null) {
+            try {
+                cleanup.freeze(area -> {
+                    if (busy.get() || flushing.get()) throw new IOException("备份任务或活动记录仍在写入");
+                    for (var player : server.getPlayerList().getPlayers()) {
+                        var pos = player.chunkPosition();
+                        if (area.dim().equals(player.level().dimension().identifier().toString())
+                                && pos.x() >= area.x1() && pos.x() <= area.x2()
+                                && pos.z() >= area.z1() && pos.z() <= area.z2())
+                            throw new IOException("停服时仍有玩家在清理选区");
+                    }
+                });
+            }
+            catch (Exception e) { LOGGER.warn("Cleanup cancelled",e); cleanup = null; }
+        }
         if (repository != null) {
             try {
                 repository.close();
@@ -351,6 +387,13 @@ public final class OnlineBackupCoordinator {
             assetCache = null;
         }
         server = null;
+    }
+
+    public synchronized void afterStop() {
+        if (cleanup == null) return;
+        try { cleanup.afterStop(s -> LOGGER.info("Region cleanup: {}",s)); }
+        catch (Exception e) { LOGGER.error("Region cleanup failed",e); }
+        finally { cleanup = null; }
     }
 
     private volatile Map<String,String> playerNames = Map.of();

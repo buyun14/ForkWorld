@@ -384,6 +384,12 @@ public final class ForkWorldCli {
             if (playerWorld != null)
                 web.enablePlayerRecovery(new com.forkworld.web.PlayerRecovery(repo, Path.of(playerWorld), null));
             web.attachAssetCache(assetCache);
+            String cleanupWorld = args.option("cleanup-world", null);
+            if (cleanupWorld != null) {
+                Path root = Path.of(cleanupWorld);
+                Path backups = Path.of(args.option("cleanup-backups",repo.toAbsolutePath().resolveSibling("region-backups").toString()));
+                web.enableCleanup(new com.forkworld.web.CleanupManager(r,root,backups,false));
+            }
             web.start();
             System.out.println("ForkWorld Web UI running at: " + web.accessUrl());
             System.out.println("Press Ctrl+C to stop.");
@@ -413,6 +419,7 @@ public final class ForkWorldCli {
                   items   --mods <jar-or-directory> [--out item-catalog.json] [--delay-ms 30]
                   palette --mods <jar-or-directory> [--out terrain-palette.json] [--delay-ms 20]
                   web     --repo <db> [--host 127.0.0.1] [--port 8765] [--token <secret>] [--player-world <stopped-world>] [--mods <dir>]
+                          [--cleanup-world <stopped-world> [--cleanup-backups <directory>]]
                 """);
     }
 

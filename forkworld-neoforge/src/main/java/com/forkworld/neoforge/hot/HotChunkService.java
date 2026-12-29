@@ -85,6 +85,11 @@ public final class HotChunkService {
         return buildPreview(server, "reset", null, dimension, rx1, rz1, rx2, rz2);
     }
 
+    public WebServerBridge.HotOpPreview previewRegenerate(MinecraftServer server, String dimension,
+            int x1,int z1,int x2,int z2) throws IOException {
+        return buildPreview(server,"regenerate",null,dimension,x1,z1,x2,z2);
+    }
+
     private WebServerBridge.HotOpPreview buildPreview(
             MinecraftServer server, String opType, String ref, String dimension,
             int rx1, int rz1, int rx2, int rz2) throws IOException {
@@ -94,7 +99,9 @@ public final class HotChunkService {
             throw new IllegalArgumentException("Outside world bounds");
         long area = (x2 - x1 + 1L) * (z2 - z1 + 1L);
         int total = (int)Math.min(area, Integer.MAX_VALUE);
+        boolean now = "regenerate".equals(opType);
         int maxAllowed = ForkWorldConfig.MAX_HOT_CHUNKS_PER_OP.get();
+        if (now) maxAllowed = Math.min(maxAllowed,ForkWorldConfig.MAX_REGENERATE.get());
         if (area > maxAllowed) {
             throw new IllegalArgumentException("Selection of " + total + " chunks exceeds maxHotChunksPerOp=" + maxAllowed);
         }
@@ -117,7 +124,8 @@ public final class HotChunkService {
                 ServerChunkCache cache = level.getChunkSource();
                 for (int cx = x1; cx <= x2; cx++) {
                     for (int cz = z1; cz <= z2; cz++) {
-                        if (cache.getChunkNow(cx, cz) != null) loaded++;
+                        if (cache.getChunkNow(cx, cz) != null ||
+                                (now && cache.chunkMap.getUpdatingChunkIfPresent(ChunkPos.pack(cx,cz)) != null)) loaded++;
                         else unloaded++;
                         // Note: forced chunk check if available on ServerLevel
                     }
@@ -140,6 +148,8 @@ public final class HotChunkService {
             throw new IOException("Timed out inspecting loaded chunk state: " + e.getMessage(), e);
         }
 
+        if (now && (counts[0] != 0 || !affected.isEmpty()))
+            throw new IllegalArgumentException("立即生成只支持未加载且无人靠近的选区");
         List<int[]> missing = resolvedRef == null ? List.of() :
                 repo.missingTerrain(resolvedRef, dimension, x1, z1, x2, z2);
         int available = total - missing.size();
@@ -147,10 +157,10 @@ public final class HotChunkService {
         String token = available == 0 ? "" : pendingConfirms.issue(opType, expires,
                 new PendingConfirm(opType, resolvedRef, dimension, x1, z1, x2, z2, available, missing));
 
-        boolean autoBackup = ForkWorldConfig.HOT_OP_AUTO_BACKUP.get();
+        boolean autoBackup = now || ForkWorldConfig.HOT_OP_AUTO_BACKUP.get();
         String msg = "restore".equals(opType)
                 ? "Will hot-restore " + available + " chunk(s) in " + dimension + " from snapshot #" + resolvedRef + " (valid 60s)."
-                : "Will reset (delete & regenerate) " + total + " chunk(s) in " + dimension + " (valid 60s).";
+                : (now ? "Regenerate now: " : "Delete terrain, generate on next load: ") + total + " chunk(s) in " + dimension + " (valid 60s).";
         return new WebServerBridge.HotOpPreview(token, opType, dimension, x1, z1, x2, z2,
                 total, counts[0], counts[1], counts[2], affected, autoBackup, resolvedRef, expires, missing, msg);
     }
@@ -275,18 +285,62 @@ public final class HotChunkService {
         Heightmap.primeHeightmaps(target, heightTypes);
     }
 
+    // Never block the tick thread waiting for generation. Clear the entire bounded group first:
+    // generating one chunk may load its neighbours, so deleting in a per-chunk loop would race.
+    private WebServerBridge.HotOpResult regenerate(MinecraftServer server, ServerLevel level, PendingConfirm pc)
+            throws Exception {
+        var cache = level.getChunkSource();
+        var positions = new ArrayList<ChunkPos>();
+        for (int x=pc.x1;x<=pc.x2;x++) for (int z=pc.z1;z<=pc.z2;z++) positions.add(new ChunkPos(x,z));
+        var cleared = new CompletableFuture<Void>();
+        server.execute(() -> {
+            try {
+                for (var pos : positions) {
+                    if (cache.chunkMap.getUpdatingChunkIfPresent(pos.pack()) != null || cache.hasChunk(pos.x(),pos.z()))
+                        throw new IllegalStateException("选区已加载，已中止");
+                }
+                if (!findAffectedPlayers(level,pc.x1,pc.z1,pc.x2,pc.z2).isEmpty())
+                    throw new IllegalStateException("有玩家进入选区");
+                var writes = positions.stream().map(p -> cache.chunkMap.write(p,(CompoundTag)null)).toArray(CompletableFuture[]::new);
+                var flush = cache.chunkMap.synchronize(true);
+                CompletableFuture.allOf(CompletableFuture.allOf(writes),flush).whenComplete((v,e) -> {
+                    if (e!=null) cleared.completeExceptionally(e);
+                    else cleared.complete(null);
+                });
+            } catch (Throwable e) { cleared.completeExceptionally(e); }
+        });
+        cleared.get();
+        for (var pos : positions) {
+            var generated = new CompletableFuture<Void>();
+            server.execute(() -> {
+                try {
+                    cache.getChunkFuture(pos.x(),pos.z(),net.minecraft.world.level.chunk.status.ChunkStatus.FULL,true)
+                            .whenComplete((result,e) -> {
+                                if (e != null) generated.completeExceptionally(e);
+                                else if (!result.isSuccess()) generated.completeExceptionally(new IOException(result.getError()));
+                                else generated.complete(null);
+                            });
+                } catch (Throwable e) { generated.completeExceptionally(e); }
+            });
+            generated.get(120,TimeUnit.SECONDS);
+        }
+        return new WebServerBridge.HotOpResult(true,positions.size(),0,0,List.of(),
+                "已请求并加载 " + positions.size() + " 个完整地形区块，随游戏正常保存");
+    }
+
     private WebServerBridge.HotOpResult executeReset(MinecraftServer server, PendingConfirm pc) throws Exception {
         ForkWorldRepository repo = requireRepo();
         ServerLevel level = resolveLevel(server, pc.dimension);
 
-        // 1. Optional safety snapshot
-        if (ForkWorldConfig.HOT_OP_AUTO_BACKUP.get()) {
+        boolean now = "regenerate".equals(pc.opType);
+        if (now || ForkWorldConfig.HOT_OP_AUTO_BACKUP.get()) {
             preOpBackupHook.runBlockingBackup(server, "pre-hot-reset",
                     "before hot reset " + pc.dimension + " (" + pc.x1 + "," + pc.z1 + ")..(" + pc.x2 + "," + pc.z2 + ")");
         }
 
         // 2. Evacuate affected players
         requireRepo().policies().checkHot(pc.dimension,pc.x1,pc.z1,pc.x2,pc.z2);
+        if (now) return regenerate(server,level,pc);
         List<String> evacuated = evacuateOnMainThread(server, level, pc.x1, pc.z1, pc.x2, pc.z2,
                 "ForkWorld 正在重置目标区块，已将您暂时传送至出生点。");
 

@@ -33,6 +33,7 @@ import {
   refreshDiffLabels,
   requestMap,
   resetMapView,
+  showDisk,
   resizeCanvas,
   selectors,
   setMapHooks,
@@ -113,6 +114,7 @@ async function refreshAll() {
     if (epoch !== refreshEpoch) return;
     markCookieConfirmed();
     state.online = !!st.onlineServer;
+    showDisk(st.cleanup);
     state.live = st.live || null;
     state.pendingOps = st.pendingOps || [];
     state.webPerformance = st.webPerformance || null;

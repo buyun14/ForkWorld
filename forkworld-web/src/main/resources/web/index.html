@@ -238,12 +238,38 @@
                 >恢复来源
                 <select id="source"></select
               ></label>
-              <div class="row">
-                <button id="restore" class="primary job">预览恢复</button
-                ><button id="reset" class="danger job">预览重置</button>
-              </div>
+              <button id="restore" class="primary job">预览历史恢复</button>
+              <h3>资源重置</h3>
+              <label>生成时机
+                <select id="resetTiming">
+                  <option value="reset">下次加载时生成</option>
+                  <option value="regenerate">立即生成（小范围）</option>
+                </select>
+              </label>
+              <p class="muted">仅处理地形，保留实体和兴趣点。区域文件不会自动缩小。</p>
+              <button id="reset" class="danger job">预览资源重置</button>
               <p id="missing"></p>
             </div>
+            <details id="diskSection">
+              <summary>空间清理 · 停服整理</summary>
+              <p id="diskHint" class="muted"></p>
+              <div id="diskOptions" hidden>
+                <label><input type="checkbox" checked disabled /> 删除选区地形，整理剩余扇区</label>
+                <label><input id="diskEntities" type="checkbox" checked /> 同步删除实体（含载具、动物）</label>
+                <label><input id="diskPoi" type="checkbox" checked /> 同步删除兴趣点（POI）</label>
+                <label>写入间隔
+                  <select id="diskDelay">
+                    <option value="120">低负载 · 120 ms</option>
+                    <option value="40">均衡 · 40 ms</option>
+                    <option value="0">不限速</option>
+                  </select>
+                </label>
+                <label><input id="diskRelease" type="checkbox" /> 成功后永久删除本次临时原档</label>
+                <button class="danger job" id="diskPreview">预览空间清理</button>
+              </div>
+              <p id="diskState" role="status"></p>
+              <button id="diskCancel" hidden>取消停服计划</button>
+            </details>
             <div id="previewSection" hidden>
               <h3>单块预览 <span id="previewLabel"></span></h3>
               <div class="preview"><img id="imgA" alt="A 无预览" /><img id="imgB" alt="B 无预览" hidden /></div>
