@@ -8,6 +8,8 @@ ForkWorld 将 Minecraft 世界视为可版本化的空间数据库：基于 **SQ
 
 ## 核心特性
 
+- **0.5.0 · [真实地形与快照对比](WORKSPACE.md#真实地形预览)** 五级缩放、Y 高度切片、双版本卷帘对比和独立变更图层。地表按内容跨快照复用，服务重启后仍可读取磁盘缓存。
+
 - **0.5.0 · [玩家数据与模组环境](WORKSPACE.md)** 查看玩家位置轨迹、对比物品组件、选择性恢复背包和末影箱槽位、经验及位置，核对快照和运行环境的模组版本。
 
 - **0.4.1 · [增量备份与保留策略](CHANGELOG.md)** 清理历史快照时保留有效扫描缓存。自动回收默认复用 SQLite 空闲页，设置 `backup.compactAfterAutoPrune = true` 可恢复自动增量收缩。
@@ -27,8 +29,8 @@ ForkWorld 将 Minecraft 世界视为可版本化的空间数据库：基于 **SQ
 - **纯服务端可用 & 富文本聊天栏 UI**：客户端**无需安装**即可进服；OP 在聊天栏即可获得可点击按钮（`[备份]` `[列表]` `[校验]` `[复制Web链接]` `[确认执行]` 等）及鼠标 Hover 详情卡片。
 - **内嵌 Web 管理面板与双层差异地图**（JDK 25 内置 `HttpServer`，零 CDN / 零框架依赖）：
   - 默认仅监听 `127.0.0.1:8765` + 随机 Bearer Token（支持 Cookie 会话自动保持）。
-  - **Layer 1 宏观网格**：直读 SQLite 索引，264 ms 秒开 4 万+ 区块（总览 / 体积热力图 / A→B 差异图层）。
-  - **Layer 2 真实 1:1 俯视地形瓦片**：按需解码 NBT 渲染 256×256 PNG（纯 Java PNG 编码，零 `java.awt`/X11 依赖，下界自动穿透基岩顶），支持 `Shift+拖拽` 框选、单区块历史时间轴与 **Before/After 分屏滑块对比**。
+  - **Layer 1 宏观网格**按维度显示已生成区块、体积热力图和 A→B 差异图层。
+  - **Layer 2 真实俯视地形**按需生成 256×256 PNG，每像素对应 1、2、4、8 或 16 个方块。支持 `Shift+拖拽` 框选、单区块历史和分屏对比。Y 高度上限只影响预览，恢复仍以完整区块为单位。
 - **热区块回滚 & 删区重置**：
   - **未加载区块**：经 `ChunkMap.write` 直接覆写或清空（兼容 C2ME），重置后玩家下次进入自动按种子重生。
   - **已加载区块**：安全疏散受影响玩家至出生点 → 通过 `SerializableChunkData.parse` 原地热替换 `LevelChunkSection` 与 `BlockEntity`、重算高度图并广播 `ClientboundLevelChunkWithLightPacket`；已加载区块的重置自动进入 `pending_ops` 队列在停服保存时执行。
@@ -79,6 +81,7 @@ ForkWorld 将 Minecraft 世界视为可版本化的空间数据库：基于 **SQ
 /forkworld retain                          # 执行 GFS 轮转并回收孤立对象
 /forkworld verify [ref]                    # SHA-256 完整性巡检
 /forkworld gc                              # 清理孤立 Blob
+/forkworld assets status|scan [full]       # 查看或刷新名称、图标和地形色板
 /forkworld web [status|start|stop|token]   # 内嵌 Web 服务控制
 /forkworld chunk history [x z]             # 单区块历史变更
 /forkworld chunk restore <ref> <x1> <z1> [x2 z2]
