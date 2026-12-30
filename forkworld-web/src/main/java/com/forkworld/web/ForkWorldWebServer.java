@@ -832,6 +832,19 @@ public final class ForkWorldWebServer implements AutoCloseable {
             return;
         }
 
+        if (path.equals("/api/map/locator") && bridge != null) {
+            if ("GET".equals(method)) {
+                sendJson(ex,200,bridge.locateTypes());
+                return;
+            }
+            if ("POST".equals(method) && "1".equals(ex.getRequestHeaders().getFirst("X-ForkWorld-Locate"))) {
+                sendJson(ex,200,bridge.locate(requireParam(q,"dim"),requireParam(q,"id"),
+                        Integer.parseInt(requireParam(q,"x")),Integer.parseInt(requireParam(q,"z"))));
+                return;
+            }
+            throw new IllegalArgumentException("请从地图发起独立查询");
+        }
+
         if (path.equals("/api/map/structures") && ("GET".equals(method) || "POST".equals(method))) {
             structureRequest(ex, method, q);
             return;

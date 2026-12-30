@@ -11,6 +11,8 @@ import java.util.*;
 final class StructureCatalog {
     private record Grid(long seed, RandomSpreadStructurePlacement spread) {}
     private final Map<String,Map<String,Grid>> grids = new HashMap<>();
+    private final Map<String,Set<String>> registered = new TreeMap<>();
+    Map<String,Set<String>> registered() { return registered; }
     private final List<Landmark> io = new ArrayList<>();
 
     StructureCatalog(MinecraftServer server) {
@@ -19,8 +21,12 @@ final class StructureCatalog {
             var state = level.getChunkSource().getGeneratorState();
             var grid = new TreeMap<String,Grid>();
             grids.put(dim,grid);
+            var ids = new TreeSet<String>();
+            registered.put(dim,ids);
             for (var holder : state.possibleStructureSets()) {
                 var set = holder.value();
+                for (var entry : set.structures()) entry.structure().unwrapKey().ifPresent(k ->
+                        ids.add(k.identifier().toString()));
                 // Reject subclasses including Unbound SoleSpread, which can override selection.
                 if (set.placement().getClass() == RandomSpreadStructurePlacement.class) {
                     var spread = (RandomSpreadStructurePlacement) set.placement();

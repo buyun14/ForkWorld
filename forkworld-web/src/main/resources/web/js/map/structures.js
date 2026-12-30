@@ -6,7 +6,7 @@ import { isBusy } from '../tasks.js';
 import { toast } from '../ui.js';
 
 let hooks, request, selected, key, notice = '';
-let lab = [], starts = [], landmarks = [], grid = [], rows = [], next = 0;
+let live = [], lab = [], starts = [], landmarks = [], grid = [], rows = [], next = 0;
 const context = () => [state.refA, state.dim].join('|');
 const title = s => names.name('structure',s.id) || s.name || s.id;
 const distance = s => Math.round(Math.hypot(s.x - state.camX*16, s.z - state.camZ*16));
@@ -15,7 +15,11 @@ const status = text => { $('structureState').textContent = text; };
 export function clearStructures() {
   request?.abort();
   request = selected = key = null;
+  live = [];
   lab = [];
+  $('liveAnswer').textContent = '';
+  $('liveActions').replaceChildren();
+  if (registry?.[state.dim]) { $('liveDimension').value = state.dim; filterLive(); }
   $('structureForget').hidden = true;
   $('structureExport').disabled = true;
   starts = []; landmarks = []; grid = []; rows = [];
@@ -62,7 +66,7 @@ function render() {
   const q = $('structureQuery').value.trim().toLowerCase();
   $('structureForget').hidden = !lab.length;
   $('structureExport').disabled = starts.length === 0;
-  const hits = [...starts, ...lab, ...landmarks, ...grid]
+  const hits = [...live, ...starts, ...lab, ...landmarks, ...grid]
     .filter(s => (title(s)+' '+s.id).toLowerCase().includes(q))
     .sort((a,b) => distance(a)-distance(b));
   rows = hits.slice(0,40);
@@ -144,6 +148,68 @@ async function load(mode) {
   }
 }
 
+let registry, locating = false;
+async function loadRegistry() {
+  if (registry || !state.online) return;
+  try {
+    registry = await api('/api/map/locator');
+    const dims = Object.keys(registry).filter(d => registry[d].length);
+    if (!dims.length) return;
+    $('liveLocator').hidden = false;
+    $('liveDimension').replaceChildren(...dims.map(d => new Option(names.label('dimension',d),d)));
+    if (registry[state.dim]?.length) $('liveDimension').value = state.dim;
+    filterLive();
+  } catch (e) { toast(e.message); }
+}
+
+function filterLive() {
+  const q = $('liveFilter').value.trim().toLowerCase();
+  const ids = (registry?.[$('liveDimension').value] || []).filter(id => names.label('structure',id).toLowerCase().includes(q));
+  $('liveStructure').replaceChildren(...ids.map(id => new Option(names.label('structure',id),id)));
+  $('liveFind').disabled = locating || !ids.length;
+  $('liveAnswer').textContent = ids.length ? '' : '当前维度没有匹配的结构';
+  $('liveActions').replaceChildren();
+}
+
+async function findLive() {
+  if (locating) return;
+  const id = $('liveStructure').value, dim = $('liveDimension').value, frame = context();
+  const raw = $('liveOrigin').value.trim();
+  const coords = raw ? raw.split(/[\s,，]+/).map(Number) : [Math.floor(state.camX*16),Math.floor(state.camZ*16)];
+  if (coords.length !== 2 || !coords.every(n => Number.isInteger(n) && Math.abs(n)<30000000))
+    return toast('请输入起点方块坐标 X Z');
+  const [x,z] = coords;
+  const out = $('liveAnswer'), actions = $('liveActions');
+  locating = true;
+  for (const field of ['liveDimension','liveFilter','liveOrigin','liveStructure']) $(field).disabled = true;
+  $('liveFind').disabled = true;
+  actions.replaceChildren();
+  out.textContent = '隔离进程正在查询，通常在 25 秒内返回…';
+  try {
+    const hit = await api('/api/map/locator?'+new URLSearchParams({dim,id,x,z}),
+      {method:'POST',headers:{'X-ForkWorld-Locate':'1'}});
+    if (frame !== context()) return;
+    if (hit.error) { out.textContent = hit.error; return; }
+    out.textContent = names.label('dimension',dim)+' · '+title(hit)+' · 同种子推算 X '+hit.x+' Z '+hit.z+
+      ' · Y '+hit.y1+'…'+hit.y2+' · 距起点约 '+Math.round(Math.hypot(hit.x-x,hit.z-z))+' 格。地形可能有差异。';
+    actions.append(button('复制坐标',()=>copy(hit.x+' '+hit.z)),
+      button('复制传送（需飞行）',()=>copy('/execute in '+dim+' run tp @s '+hit.x+' '+(hit.y2+3)+' '+hit.z)));
+    if (state.dim === dim) {
+      key = frame;
+      live = [{id,x:hit.x,z:hit.z,kind:'同种子推算'}];
+      $('structureQuery').value = '';
+      selected = live[0];
+      render();
+      hooks.focus(hit.x,hit.z);
+    }
+  } catch (e) { out.textContent = e.message; }
+  finally {
+    locating = false;
+    for (const field of ['liveDimension','liveFilter','liveOrigin','liveStructure']) $(field).disabled = false;
+    $('liveFind').disabled = !$('liveStructure').value;
+  }
+}
+
 export function initStructures(callbacks) {
   hooks = callbacks;
   $('structureLoad').onclick = () => load('new');
@@ -183,7 +249,14 @@ export function initStructures(callbacks) {
       render();
     } catch (error) { toast(error.message); }
   };
-  $('structures').ontoggle = hooks.draw;
+  $('structures').ontoggle = () => {
+    hooks.draw();
+    if ($('structures').open) loadRegistry();
+  };
+  $('liveDimension').onchange = filterLive;
+  $('liveFilter').oninput = filterLive;
+  $('liveStructure').onchange = () => { $('liveAnswer').textContent=''; $('liveActions').replaceChildren(); };
+  $('liveFind').onclick = findLive;
   updateStructures();
 }
 

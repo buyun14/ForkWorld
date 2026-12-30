@@ -91,6 +91,8 @@ java -jar forkworld-cli-0.6.0-all.jar items --mods client.jar --out vanilla-item
 
 **旧仓库与 I/O**。升级仅添加 SQLite 派生表。备份复用已经解压的地形数据，只为结构起点写入记录，并随未引用内容的 GC 删除。跳过的旧区块不会自动补扫。Shift 框选含结构起点的 1–16 个区块后点「补查选区」，按需读取快照仓库，单块上限 4 MiB、每批解压总量上限 8 MiB、请求间隔至少 2 秒。异常布局或超额块可能被跳过。普通查询只读取索引和快照元数据，缓存命中每页最多核验 512 行，未命中最多 24 行，约 150 ms 后在行间分页。取消请求只停止浏览器等待，已开始的有界读取可继续完成。没有后台全盘扫描。
 
+**独立寻址（可选，Linux）**。配置见 [部署说明](tools/locator/README.md)。在线面板展开结构寻址即可选任意已注册维度和结构，允许填写起点方块 X Z。可从主世界查其他维度。游戏内继续使用 `/locate structure <id 或 #标签>`，跨维度用 `/execute in unbound:titan positioned 0 100 0 run locate structure unbound:titan_kraken_beacon`。命令沿用原权限，立即返回已受理，结果稍后显示，命令方块不能再把命令返回值当距离。独立进程模式优先于下方单项保护。
+
 **命令保护**。NeoForge 的 `[hot_ops] guardLokiLocate = true` 默认拦截 `locate structure unbound:io_loki_bell` 及通过 `execute … run` 解析到同一命令的调用。仅覆盖这个确切 ID，不拦截结构标签、其他模组直接发起的定位或所有耗时命令。无需放宽看门狗阈值。
 
 ### 区块操作怎么选

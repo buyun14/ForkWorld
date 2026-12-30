@@ -239,6 +239,16 @@
           <aside id="panel">
             <details id="structures">
               <summary>结构寻址</summary>
+              <div id="liveLocator" hidden>
+                <label>独立寻址 · 当前服务器<select id="liveDimension"></select></label>
+                <input id="liveFilter" type="search" placeholder="搜索结构中文名或 ID" aria-label="筛选已注册结构" />
+                <select id="liveStructure" aria-label="选择已注册结构"></select>
+                <input id="liveOrigin" placeholder="起点 X Z，留空用地图中心" aria-label="独立寻址起点" />
+                <button type="button" class="primary" id="liveFind">查找结构</button>
+                <p id="liveAnswer" role="status"></p>
+                <div class="row" id="liveActions"></div>
+                <hr />
+              </div>
               <p class="muted">在快照 A 的当前维度查找结构起点。旧存档可框选后补查，每次 1–16 块。未收录不代表不存在。</p>
               <input type="search" id="structureQuery" placeholder="中文名或 ID，如 洛基之钟" aria-label="结构名称" />
               <div class="row">

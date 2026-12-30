@@ -19,7 +19,8 @@ const ForkWorldNames = (() => {
     buried_treasure:'埋藏的宝藏', shipwreck:'沉船', desert_pyramid:'沙漠神殿', jungle_pyramid:'丛林神庙',
     igloo:'雪屋', ocean_ruin_cold:'冷水海底废墟', ocean_ruin_warm:'暖水海底废墟',
   });
-  add('structure','unbound',{io_loki_bell:'洛基之钟',europa_sleeping_ark:'沉睡方舟'});
+  add('structure','unbound',{io_loki_bell:'洛基之钟',europa_sleeping_ark:'沉睡方舟',
+    titan_kraken_beacon:'克拉肯信标',titan_huygens_probe:'惠更斯探测器'});
   add('entity', 'minecraft', {
     horse:'马', donkey:'驴', mule:'骡', skeleton_horse:'骷髅马', zombie_horse:'僵尸马', camel:'骆驼',
     pig:'猪', strider:'炽足兽', llama:'羊驼', minecart:'矿车', boat:'船', happy_ghast:'快乐恶魂',

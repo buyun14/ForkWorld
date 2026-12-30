@@ -16,6 +16,7 @@ import com.forkworld.core.model.VerifyReport;
 import com.forkworld.core.scanner.DirtyHint;
 import com.forkworld.core.scanner.WorldLayoutScanner;
 import com.forkworld.neoforge.config.ForkWorldConfig;
+import com.forkworld.neoforge.locate.Locator;
 import com.forkworld.neoforge.config.BackupSettings;
 import com.forkworld.core.model.BackupPolicy;
 import com.forkworld.core.engine.ExitBackup;
@@ -166,6 +167,14 @@ public final class OnlineBackupCoordinator {
         var environment = ModEnvironmentCollector.collect();
         var catalog = new StructureCatalog(server);
         WebServerBridge bridge = new WebServerBridge() {
+            @Override public Map<String,java.util.Set<String>> locateTypes() {
+                return Locator.ENABLED ? catalog.registered() : Map.of();
+            }
+            @Override public Object locate(String dim,String id,int x,int z) {
+                if (!catalog.registered().getOrDefault(dim,java.util.Set.of()).contains(id))
+                    throw new IllegalArgumentException("该维度没有此结构");
+                return Locator.submit(new Locator.Query(dim,id,x,z)).join();
+            }
             @Override public java.util.List<Landmark> landmarks(String dim) { return catalog.landmarks(dim); }
             @Override public java.util.Set<String> predictionTypes(String dim) { return catalog.types(dim); }
             @Override public java.util.List<Landmark> predict(String dim, String id, int x, int z) {
