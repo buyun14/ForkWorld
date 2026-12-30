@@ -12,6 +12,8 @@ public final class WebTasks {
 
     private final Map<String, Task> history = new LinkedHashMap<>();
     private String active;
+
+    synchronized boolean running() { return active != null; }
     private String analysisId;
     private Object analysis;
 

@@ -472,6 +472,51 @@ public final class ForkWorldWebServer implements AutoCloseable {
         sendJson(ex, 200, result);
     }
 
+    private long lastStructureRead;
+
+    private void structureRequest(HttpExchange ex, String method, Map<String,String> q) throws IOException {
+        boolean backfill = method.equals("POST");
+        if (backfill && !"1".equals(ex.getRequestHeaders().getFirst("X-ForkWorld-Structures")))
+            throw new IllegalArgumentException("补查需手动确认");
+        String dim = requireParam(q,"dim");
+        if (dim.length() > 200 || !dim.matches("[a-z0-9_.-]+:[a-z0-9_./-]+"))
+            throw new IllegalArgumentException("无效维度");
+        if (tasks.running() || (bridge != null && Boolean.TRUE.equals(bridge.getLiveServerStatus().get("busy")))
+                || !inspection.tryAcquire()) {
+            sendJson(ex,429,Map.of("error","备份或检查进行中，请稍后再试"));
+            return;
+        }
+        Object result;
+        try {
+            String ref = requireParam(q,"ref");
+            if (backfill) {
+                long now = System.nanoTime();
+                if (lastStructureRead != 0 && now - lastStructureRead < 2_000_000_000L) {
+                    sendJson(ex,429,Map.of("error","请间隔两秒再补查"));
+                    return;
+                }
+                lastStructureRead = now;
+                result = repository.checkStructures(ref,dim,Integer.parseInt(requireParam(q,"x1")),
+                        Integer.parseInt(requireParam(q,"z1")),Integer.parseInt(requireParam(q,"x2")),
+                        Integer.parseInt(requireParam(q,"z2")));
+            } else {
+                if (q.containsKey("predict")) {
+                    int x = Integer.parseInt(requireParam(q,"x")), z = Integer.parseInt(requireParam(q,"z"));
+                    if (bridge == null || Math.abs((long)x) >= 30000000 || Math.abs((long)z) >= 30000000)
+                        throw new IllegalArgumentException("仅在线地图支持预测，请检查地图中心");
+                    sendJson(ex,200,bridge.predict(dim,requireParam(q,"predict"),x,z));
+                    return;
+                }
+                long cursor = Long.parseLong(q.getOrDefault("cursor","0"));
+                var page = repository.structures(ref,dim,cursor);
+                result = Map.of("starts",page.starts(),"next",page.next(),
+                        "types",bridge == null ? List.of() : bridge.predictionTypes(dim),
+                        "landmarks",bridge == null ? List.of() : bridge.landmarks(dim));
+            }
+        } finally { inspection.release(); }
+        sendJson(ex,200,result);
+    }
+
     private final java.util.concurrent.Semaphore inspection = new java.util.concurrent.Semaphore(1);
 
     private void inspect(HttpExchange ex, String path, Map<String,String> q) throws IOException {
@@ -784,6 +829,11 @@ public final class ForkWorldWebServer implements AutoCloseable {
             String from = stableId(a), to = stableId(b);
             sendJsonBytes(ex, responses.get(List.of("diff", from, to),
                     () -> jsonBytes(repository.diff(from, to))));
+            return;
+        }
+
+        if (path.equals("/api/map/structures") && ("GET".equals(method) || "POST".equals(method))) {
+            structureRequest(ex, method, q);
             return;
         }
 

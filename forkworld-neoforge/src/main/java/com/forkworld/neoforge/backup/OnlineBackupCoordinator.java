@@ -164,7 +164,13 @@ public final class OnlineBackupCoordinator {
         }
         String tok = resolveWebToken();
         var environment = ModEnvironmentCollector.collect();
+        var catalog = new StructureCatalog(server);
         WebServerBridge bridge = new WebServerBridge() {
+            @Override public java.util.List<Landmark> landmarks(String dim) { return catalog.landmarks(dim); }
+            @Override public java.util.Set<String> predictionTypes(String dim) { return catalog.types(dim); }
+            @Override public java.util.List<Landmark> predict(String dim, String id, int x, int z) {
+                return catalog.candidates(dim,id,x,z);
+            }
             @Override public BackupPolicy backupPolicy() { return BackupSettings.current(); }
             @Override public BackupPolicy updateBackupPolicy(BackupPolicy expected, BackupPolicy next) {
                 if (stopping) throw new IllegalStateException("服务器正在停止");

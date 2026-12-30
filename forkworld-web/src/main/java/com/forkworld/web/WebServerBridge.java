@@ -9,6 +9,10 @@ import java.util.Map;
  * When running offline via forkworld-cli web, bridge is null.
  */
 public interface WebServerBridge {
+    record Landmark(String id, String name, int x, int z) {}
+    default java.util.List<Landmark> landmarks(String dim) { return java.util.List.of(); }
+    default java.util.Set<String> predictionTypes(String dim) { return java.util.Set.of(); }
+    default java.util.List<Landmark> predict(String dim, String id, int x, int z) { return java.util.List.of(); }
     default BackupPolicy backupPolicy() { return null; }
     default BackupPolicy updateBackupPolicy(BackupPolicy expected, BackupPolicy next) {
         throw new UnsupportedOperationException();
