@@ -32,3 +32,11 @@ test('catalog storage retains aliases and omits icons', () => {
   assert.equal(b.name('dimension','unbound:moon'), '月球');
   assert.equal(b.count(), 0);
 });
+
+test('structure names are scoped and preserved on export', () => {
+  const names = registry();
+  names.ingest({'structure.test.bell.name':'测试钟'});
+  assert.equal(names.name('structure','unbound:io_loki_bell'),'洛基之钟');
+  assert.equal(names.exportNames().structures['test:bell'],'测试钟');
+  assert.equal(names.name('item','test:bell'),undefined);
+});

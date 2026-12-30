@@ -1,3 +1,4 @@
+import { initStructures, clearStructures, drawStructures, updateStructures } from '../map/structures.js';
 import { $, state, syncHash } from '../state.js';
 import { decodeTile, tileIndex, parentIndex, tileKey, visibleTiles } from '../map/terrain.js';
 import { api, authHeaders, authQuery, post } from '../api.js';
@@ -66,6 +67,7 @@ export function frameKey() {
 }
 
 export function updateMapControls() {
+  updateStructures();
   $('restore').disabled = isBusy() || !ready || !state.selectedRect || !$('source').value;
   $('diskPreview').disabled = checkingDisk || isBusy() || !ready || !state.selectedRect;
   $('reset').disabled = isBusy() || !ready || !state.selectedRect;
@@ -127,6 +129,7 @@ function invalidate() {
 }
 
 function transition() {
+  clearStructures();
   clearTimeout(scrubTimer);
   ready = false;
   invalidate();
@@ -717,7 +720,7 @@ function renderFrame() {
       drawBase(w, h, ppc, dual ? (i ? 'B' : 'A') : terrain ? 'A' : null);
     }
     if (ready && state.mode === 'terrain' && state.terrainDiff && state.refB) drawChanges(w, h, ppc);
-    overlay(w, h, ppc);
+    overlay(w, h, ppc, i === 0);
     ctx.restore();
   }
   drawGridOverlay(canvas.clientWidth, h, ppc);
@@ -727,8 +730,9 @@ function renderFrame() {
   }
 }
 
-function overlay(w, h, ppc) {
+function overlay(w, h, ppc, primary) {
   drawAtlas(ctx, w, h, ppc);
+  if (primary) drawStructures(ctx, worldToScreen, ppc);
   drawPendingOpsOverlay(ppc);
   drawTrailOverlay();
   ctx.fillStyle = '#fc4756';
@@ -1179,6 +1183,13 @@ export function setTerrainHeight(value) {
 }
 
 export function initMapEvents() {
+  initStructures({ draw, isMapReady, focus(x,z) {
+    state.camX = (x + 0.5) / 16;
+    state.camZ = (z + 0.5) / 16;
+    state.pxPerChunk = Math.max(18, state.pxPerChunk);
+    syncHash(true);
+    draw();
+  } });
   const slider = $('heightRange');
   const field = $('heightInput');
   $('autoHeight').onclick = () => setTerrainHeight(null);

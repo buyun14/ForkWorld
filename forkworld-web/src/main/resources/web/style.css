@@ -1468,3 +1468,16 @@ dialog .row {
 .playerCategories button { font-size: 12px; padding: 4px 9px; }
 .playerCategories button[aria-pressed="true"] { background: var(--accent); color: white; }
 #profile section small { overflow-wrap: anywhere; }
+
+#structures { margin: 0 0 14px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+#structures summary { cursor: pointer; font-weight: 650; color: var(--accent); }
+#structures input, #structures select { width: 100%; min-width: 0; margin-bottom: 6px; }
+#structures .row { display: flex; gap: 5px; flex-wrap: wrap; margin: 4px 0; }
+#structures button { font-size: 12px; padding: 6px 8px; }
+#structureResults { max-height: 36vh; overflow-y: auto; }
+#structureResults article { background: var(--surface-2); border-radius: 8px; padding: 9px; margin-bottom: 6px; overflow-wrap: anywhere; }
+#structureResults small { display: block; color: var(--muted); line-height: 1.6; }
+#structureResults b { font-size: 13px; }
+#structureResults article[data-selected] { box-shadow: inset 0 0 0 2px var(--accent); }
+#structureState { white-space: pre-line; }
+#structureLab { margin-top: 10px; font-size: 12px; }

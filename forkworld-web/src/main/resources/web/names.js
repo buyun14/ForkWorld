@@ -10,6 +10,16 @@ const ForkWorldNames = (() => {
     saturn:'土星', uranus:'天王星', neptune:'海王星', pluto:'冥王星', space:'太空', orbit:'轨道',
     io:'木卫一', europa:'木卫二', ganymede:'木卫三', callisto:'木卫四', titan:'土卫六',
   });
+  add('structure', 'minecraft', {
+    ancient_city:'远古城市', stronghold:'要塞', fortress:'下界要塞', monument:'海底神殿',
+    mansion:'林地府邸', mineshaft:'废弃矿井', mineshaft_mesa:'恶地废弃矿井', end_city:'末地城',
+    trail_ruins:'古迹废墟', trial_chambers:'试炼密室', ruined_portal:'废弃传送门', bastion_remnant:'堡垒遗迹',
+    village_plains:'平原村庄', village_taiga:'针叶林村庄', village_snowy:'雪原村庄', village_desert:'沙漠村庄',
+    village_savanna:'热带草原村庄', pillager_outpost:'掠夺者前哨站', swamp_hut:'沼泽小屋',
+    buried_treasure:'埋藏的宝藏', shipwreck:'沉船', desert_pyramid:'沙漠神殿', jungle_pyramid:'丛林神庙',
+    igloo:'雪屋', ocean_ruin_cold:'冷水海底废墟', ocean_ruin_warm:'暖水海底废墟',
+  });
+  add('structure','unbound',{io_loki_bell:'洛基之钟',europa_sleeping_ark:'沉睡方舟'});
   add('entity', 'minecraft', {
     horse:'马', donkey:'驴', mule:'骡', skeleton_horse:'骷髅马', zombie_horse:'僵尸马', camel:'骆驼',
     pig:'猪', strider:'炽足兽', llama:'羊驼', minecart:'矿车', boat:'船', happy_ghast:'快乐恶魂',
@@ -71,10 +81,12 @@ const ForkWorldNames = (() => {
       const key = kind + '/' + id;
       if (han.test(text) || !han.test(next.get(key) || imported.get(key) || '')) next.set(key, text);
     }
-    for (const [field, kind] of Object.entries({names:'item',dimensions:'dimension',entities:'entity',components:'component'})) {
+    for (const [field, kind] of Object.entries({structures:'structure',names:'item',dimensions:'dimension',entities:'entity',components:'component'})) {
       for (const [id, value] of Object.entries(data[field] || {})) put(kind, id, value);
     }
     for (const [key, value] of Object.entries(data)) {
+      const structure = /^structure\.([a-z0-9_-]+)\.(.+)\.name$/.exec(key);
+      if (structure) put('structure', structure[1] + ':' + structure[2], value);
       const match = /^(item|block|entity|dimension|planet|component|data_component_type)\.([a-z0-9_-]+)\.(.+)$/.exec(key);
       if (!match) continue;
       const [, type, ns, path] = match;
@@ -87,10 +99,10 @@ const ForkWorldNames = (() => {
     return next.size;
   }
   function exportNames() {
-    const data = {names:{}, dimensions:{}, entities:{}, components:{}};
+    const data = {structures:{}, names:{}, dimensions:{}, entities:{}, components:{}};
     for (const [key, text] of imported) {
       const i = key.indexOf('/');
-      const field = {item:'names', dimension:'dimensions', entity:'entities', component:'components'}[key.slice(0,i)];
+      const field = {structure:'structures', item:'names', dimension:'dimensions', entity:'entities', component:'components'}[key.slice(0,i)];
       data[field][key.slice(i+1)] = text;
     }
     return data;

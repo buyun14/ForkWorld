@@ -237,6 +237,31 @@
             <input id="divider" class="srOnly" aria-label="滑动对比" type="range" min="2" max="98" value="50" hidden />
           </div>
           <aside id="panel">
+            <details id="structures">
+              <summary>结构寻址</summary>
+              <p class="muted">在快照 A 的当前维度查找结构起点。旧存档可框选后补查，每次 1–16 块。未收录不代表不存在。</p>
+              <input type="search" id="structureQuery" placeholder="中文名或 ID，如 洛基之钟" aria-label="结构名称" />
+              <div class="row">
+                <button id="structureLoad" class="primary">查询索引</button>
+                <button id="structureMore" hidden>加载更多</button>
+                <button id="structureCheck" title="仅从快照读取所选的 1–16 个区块">补查选区</button>
+              </div>
+              <div id="structureGrid" hidden>
+                <select id="structureType" aria-label="当前服务端可预测的结构"></select>
+                <button id="structurePredict">预测中心附近候选</button>
+              </div>
+              <p id="structureState" class="muted" role="status"></p>
+              <div id="structureResults"></div>
+              <details id="structureLab">
+                <summary>隔离服对照</summary>
+                <p class="muted">在同种子、同模组的测试服生成目标区并备份，导出快照记录后在此载入。仅当前浏览器显示，不验证种子、不改存档。</p>
+                <button id="structureExport">导出匹配的快照记录</button>
+                <button id="structureImport">载入对照文件</button>
+                <button id="structureForget" hidden>清除对照</button>
+                <input type="file" id="structureFile" accept=".json" hidden />
+              </details>
+              <input id="structureCopy" readonly hidden aria-label="手动复制" />
+            </details>
             <h2>区块检查器</h2>
             <p id="selectionInfo">点击区块或按 Shift 拖动框选</p>
             <div id="hotOpSection" hidden>
