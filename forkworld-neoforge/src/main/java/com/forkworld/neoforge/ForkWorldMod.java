@@ -31,6 +31,7 @@ public final class ForkWorldMod {
         container.registerConfig(ModConfig.Type.LOCAL, ForkWorldConfig.SPEC);
 
         NeoForge.EVENT_BUS.addListener(this::onRegisterCommands);
+        NeoForge.EVENT_BUS.addListener(this::guardLocate);
         NeoForge.EVENT_BUS.addListener(this::beforeWorldLoad);
         NeoForge.EVENT_BUS.addListener(this::afterWorldClose);
         NeoForge.EVENT_BUS.addListener(this::onServerStarting);
@@ -69,6 +70,19 @@ public final class ForkWorldMod {
 
     private void afterWorldClose(net.neoforged.neoforge.event.server.ServerStoppedEvent event) {
         coordinator.afterStop();
+    }
+
+    private void guardLocate(net.neoforged.neoforge.event.CommandEvent event) {
+        var parsed = event.getParseResults();
+        var ctx = parsed.getContext().getLastChild();
+        var nodes = ctx.getNodes();
+        if (nodes.size() != 3 || !nodes.get(0).getNode().getName().equals("locate")
+                || !nodes.get(1).getNode().getName().equals("structure")
+                || !nodes.get(2).getRange().get(parsed.getReader().getString()).equals("unbound:io_loki_bell")
+                || !ForkWorldConfig.GUARD_LOKI_LOCATE.get()) return;
+        event.setCanceled(true);
+        parsed.getContext().getSource().sendFailure(net.minecraft.network.chat.Component.literal(
+                "[ForkWorld] 洛基之钟的同步定位可能导致服务器超时。请打开 Web 地图 → 木卫一 → 结构寻址。"));
     }
 
     private void onServerStarting(ServerStartingEvent event) {

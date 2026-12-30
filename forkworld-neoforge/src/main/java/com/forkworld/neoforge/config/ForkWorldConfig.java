@@ -35,6 +35,7 @@ public final class ForkWorldConfig {
 
     // Hot chunk operations
     public static final ModConfigSpec.ConfigValue<String> CLEANUP_BACKUPS;
+    public static final ModConfigSpec.BooleanValue GUARD_LOKI_LOCATE;
     public static final ModConfigSpec.IntValue MAX_REGENERATE;
     public static final ModConfigSpec.BooleanValue HOT_OP_AUTO_BACKUP;
     public static final ModConfigSpec.BooleanValue ATLAS_AUTO_EXPORT;
@@ -137,6 +138,8 @@ public final class ForkWorldConfig {
         b.pop();
 
         b.push("hot_ops");
+        GUARD_LOKI_LOCATE = b.comment("Block direct /locate structure unbound:io_loki_bell (Unbound 0.19.0 watchdog risk).")
+                .define("guardLokiLocate", true);
         CLEANUP_BACKUPS = b.comment("Original Anvil files retained after offline cleanup. Use another disk for net space savings.")
                 .define("cleanupBackups", "forkworld/region-backups");
         MAX_REGENERATE = b.comment("Maximum number of unloaded chunks regenerated immediately per request.")
