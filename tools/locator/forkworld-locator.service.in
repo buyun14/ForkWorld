@@ -1,0 +1,30 @@
+[Unit]
+Description=ForkWorld isolated structure locator
+After=local-fs.target
+StartLimitIntervalSec=300
+StartLimitBurst=4
+
+[Service]
+Type=simple
+DynamicUser=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+RuntimeDirectory=forkworld-locator
+RuntimeDirectoryMode=0700
+UMask=0077
+Environment=INSTANCE=@INSTANCE@
+LoadCredential=worldgen:@INSTANCE@/world/data/minecraft/world_gen_settings.dat
+ExecStart=/bin/bash /opt/forkworld-locator/worker.sh
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=150%
+MemoryMax=5G
+Restart=always
+RestartSec=4
+TimeoutStopSec=25
+
+[Install]
+WantedBy=multi-user.target

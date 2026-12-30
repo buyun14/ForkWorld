@@ -1,6 +1,11 @@
 package com.forkworld.neoforge;
 
 import com.forkworld.neoforge.backup.OnlineBackupCoordinator;
+import com.forkworld.neoforge.locate.Locator;
+import net.minecraft.commands.Commands;
+import net.minecraft.commands.arguments.ResourceOrTagKeyArgument;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.network.chat.Component;
 import com.forkworld.neoforge.command.ForkWorldCommand;
 import com.forkworld.neoforge.config.ForkWorldConfig;
 import net.neoforged.fml.ModContainer;
@@ -28,6 +33,10 @@ public final class ForkWorldMod {
     private final OnlineBackupCoordinator coordinator = new OnlineBackupCoordinator();
 
     public ForkWorldMod(ModContainer container) {
+        if (Boolean.getBoolean("forkworld.worker")) {
+            NeoForge.EVENT_BUS.addListener(com.forkworld.neoforge.locate.Locator::startWorker);
+            return;
+        }
         container.registerConfig(ModConfig.Type.LOCAL, ForkWorldConfig.SPEC);
 
         NeoForge.EVENT_BUS.addListener(this::onRegisterCommands);
@@ -57,6 +66,33 @@ public final class ForkWorldMod {
 
     private void onRegisterCommands(RegisterCommandsEvent event) {
         ForkWorldCommand.register(event.getDispatcher(), coordinator);
+        if (!Locator.ENABLED) return;
+        // Replace only the executor, retaining vanilla permissions, suggestions and /execute context.
+        var root = event.getDispatcher().getRoot().getChild("locate");
+        if (root == null || root.getChild("structure") == null) return;
+        root.getChild("structure").addChild(Commands.argument("structure",
+                ResourceOrTagKeyArgument.resourceOrTagKey(Registries.STRUCTURE)).executes(ctx -> {
+            var src = ctx.getSource();
+            var nodes = ctx.getNodes();
+            String raw = nodes.getLast().getRange().get(ctx.getInput());
+            String target = raw.startsWith("#") ? raw.substring(1) : raw;
+            String id = (raw.startsWith("#") ? "#" : "") + net.minecraft.resources.Identifier.parse(target);
+            var pos = src.getPosition();
+            var dim = src.getLevel().dimension().identifier().toString();
+            var query = new Locator.Query(dim,id,(int)Math.floor(pos.x),(int)Math.floor(pos.z));
+            var server = src.getServer();
+            src.sendSuccess(() -> Component.literal("[ForkWorld] 正在独立查询 " + id + " …"),false);
+            Locator.submit(query).thenAccept(hit -> server.execute(() -> {
+                if (hit.error()!=null) {
+                    src.sendFailure(Component.literal("[ForkWorld] "+hit.error()));
+                    return;
+                }
+                long distance = Math.round(Math.hypot(hit.x()-pos.x,hit.z()-pos.z));
+                src.sendSuccess(() -> Component.literal("[ForkWorld] "+hit.id()+" · "+dim+"  X "+hit.x()+
+                        "  Z "+hit.z()+"  Y "+hit.y1()+"…"+hit.y2()+" · "+distance+" 格（同种子推算）"),false);
+            }));
+            return 1;
+        }).build());
     }
 
     private void beforeWorldLoad(net.neoforged.neoforge.event.server.ServerAboutToStartEvent event) {
@@ -73,6 +109,7 @@ public final class ForkWorldMod {
     }
 
     private void guardLocate(net.neoforged.neoforge.event.CommandEvent event) {
+        if (Locator.ENABLED) return;
         var parsed = event.getParseResults();
         var ctx = parsed.getContext().getLastChild();
         var nodes = ctx.getNodes();
