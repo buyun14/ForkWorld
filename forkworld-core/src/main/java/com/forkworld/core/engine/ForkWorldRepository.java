@@ -415,6 +415,7 @@ public final class ForkWorldRepository implements AutoCloseable {
                 }
             }
 
+            var starts = new StructureIndex.Batch();
             // 2. Process Anvil .mca region files
             Set<String> seenRegions = new HashSet<>(scan.mcaFiles().size() * 2);
             for (WorldLayoutScanner.ScannedFile sf : scan.mcaFiles()) {
@@ -497,6 +498,7 @@ public final class ForkWorldRepository implements AutoCloseable {
                     }
                 }
 
+                boolean terrain = "region".equals(WorldLayoutScanner.extractRegionType(rel));
                 // Hash and store newly read chunks
                 for (AnvilRegionReader.ChunkEntry ce : readMap.values()) {
                     readChunks++;
@@ -511,6 +513,7 @@ public final class ForkWorldRepository implements AutoCloseable {
                     } else {
                         dedupedChunks++;
                     }
+                    if (terrain) starts.collect(rel, ce.slotIndex(), hash, ce.rawBytes());
                     ChunkRef curRef = new ChunkRef(hash, ce.origCodec(), ce.timestamp());
                     currentState.putChunk(rel, ce.slotIndex(), curRef);
 
@@ -647,6 +650,7 @@ public final class ForkWorldRepository implements AutoCloseable {
                 }
             }
 
+            starts.flush(conn);
             if (!chunkDeltaRows.isEmpty()) {
                 try (PreparedStatement ps = conn.prepareStatement("""
                         INSERT INTO chunk_deltas(snapshot_id, region_path, slot_index, deleted, blob_hash, orig_codec, timestamp)
@@ -1331,6 +1335,59 @@ public final class ForkWorldRepository implements AutoCloseable {
     public synchronized List<ChunkSummary> listRegionChunks(String snapshotRef, String dimension) throws IOException {
         var index = indexedMap(resolveSnapshotInfo(snapshotRef).id(), false);
         return index.map().chunks(dimension, index.sizes());
+    }
+
+    /** Reuse the map projection. No blob payloads, MCA files or game APIs on this path. */
+    public synchronized StructureIndex.Page structures(String ref, String dim, long cursor) throws IOException {
+        if (cursor < 0) throw new IllegalArgumentException("无效结构游标");
+        long id = resolveSnapshotInfo(ref).id();
+        try {
+            return StructureIndex.page(db.connection(), (MapSnapshot) cachedView(new MapView(id)), id, dim, cursor);
+        } catch (SQLException e) { throw new IOException("读取结构索引失败",e); }
+    }
+
+    /** Explicit small backfill only. Never traverse files or index a whole dimension on open. */
+    public synchronized StructureIndex.Checked checkStructures(String ref, String dim,
+            int x1, int z1, int x2, int z2) throws IOException {
+        if (x1 < -1875000 || z1 < -1875000 || x2 >= 1875000 || z2 >= 1875000
+                || x2 < x1 || z2 < z1 || (1L+x2-x1)*(1L+z2-z1) > 16)
+            throw new IllegalArgumentException("一次最多补查 16 个区块");
+        long id = resolveSnapshotInfo(ref).id();
+        var batch = new StructureIndex.Batch();
+        int chunks = 0;
+        long remaining = 8L << 20;
+        var conn = db.connection();
+        try (var query = conn.prepareStatement("""
+                SELECT raw_size,codec,data FROM blobs WHERE hash=? AND raw_size BETWEEN 1 AND ?
+                AND stored_size BETWEEN 1 AND 4194304
+                """)) {
+            for (int rx=x1>>5; rx<=x2>>5; rx++) for (int rz=z1>>5; rz<=z2>>5; rz++) {
+                var state = tileState(id,dim,rx*2,rz*2);
+                for (var region : state.chunks.entrySet()) {
+                    String path = region.getKey();
+                    if (!dim.equals(WorldLayoutScanner.extractDimensionLabel(path))
+                            || !"region".equals(WorldLayoutScanner.extractRegionType(path))) continue;
+                    var coords = AnvilRegionReader.parseRegionCoords(Path.of(path));
+                    for (var entry : region.getValue().entrySet()) {
+                        int slot = entry.getKey(), x = coords.chunkX(slot), z = coords.chunkZ(slot);
+                        if (x < x1 || x > x2 || z < z1 || z > z2) continue;
+                        if (chunks >= 16 || remaining == 0) { batch.skipped++; continue; }
+                        var hash = entry.getValue().hash();
+                        query.setBytes(1,hash.bytes());
+                        query.setLong(2,Math.min(remaining, StructureIndex.MAX_BYTES));
+                        try (var row = query.executeQuery()) {
+                            if (!row.next()) { batch.skipped++; continue; }
+                            byte[] raw = SqliteBlobStore.decodeAndVerify(hash,row.getInt(1),row.getInt(2),row.getBytes(3));
+                            remaining -= raw.length;
+                            chunks++;
+                            batch.collect(path,slot,hash,raw);
+                        }
+                    }
+                }
+            }
+            batch.flush(conn);
+            return new StructureIndex.Checked(chunks,batch.skipped,batch.rows.size());
+        } catch (SQLException e) { throw new IOException("补查结构失败",e); }
     }
 
     private record TileRegion(long snapshotId, String dimension, int rx, int rz) {}

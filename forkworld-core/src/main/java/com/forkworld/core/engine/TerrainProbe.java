@@ -4,16 +4,15 @@ import java.io.*;
 import java.util.*;
 
 /** Inspect raw section block_states (including properties), without reserializing NBT. */
-final class TerrainProbe {
-    private final DataInputStream in;
+final class TerrainProbe extends NbtCursor {
     private final byte[] raw;
     private final Map<Integer,byte[]> states = new TreeMap<>();
     long inhabited = -1;
     int blockEntities = -1;
 
     TerrainProbe(byte[] raw, int x, int z) throws IOException {
+        super(raw);
         this.raw = raw;
-        in = new DataInputStream(new ByteArrayInputStream(raw));
         require(in.readUnsignedByte() == 10);
         in.readUTF();
         Set<String> keys = new HashSet<>();
@@ -65,36 +64,5 @@ final class TerrainProbe {
             }
         }
         if(blocks!=null) require(y!=null && states.put(y,blocks)==null);
-    }
-
-    private static void require(boolean ok) throws IOException {
-        if(!ok) throw new IOException("Unsupported chunk layout");
-    }
-    private int count() throws IOException {
-        int n=in.readInt();
-        require(n>=0 && n<=in.available());
-        return n;
-    }
-    private void skip(int type,int depth) throws IOException {
-        require(depth<128);
-        switch(type) {
-            case 1 -> in.skipNBytes(1);
-            case 2 -> in.skipNBytes(2);
-            case 3,5 -> in.skipNBytes(4);
-            case 4,6 -> in.skipNBytes(8);
-            case 7,11,12 -> in.skipNBytes((long)count()*(type==7?1:type==11?4:8));
-            case 8 -> in.skipNBytes(in.readUnsignedShort());
-            case 9 -> {
-                int item=in.readUnsignedByte(), n=count();
-                for(int i=0;i<n;i++) skip(item,depth+1);
-            }
-            case 10 -> {
-                for(int t;(t=in.readUnsignedByte())!=0;) {
-                    in.skipNBytes(in.readUnsignedShort());
-                    skip(t,depth+1);
-                }
-            }
-            default -> throw new IOException("Invalid NBT type");
-        }
     }
 }

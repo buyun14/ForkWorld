@@ -83,6 +83,16 @@ public final class RepositoryDatabase implements AutoCloseable {
                     ) WITHOUT ROWID
                     """);
             st.execute("""
+                    CREATE TABLE IF NOT EXISTS structure_starts (
+                        hash BLOB NOT NULL REFERENCES blobs(hash) ON DELETE CASCADE,
+                        dim TEXT NOT NULL, path TEXT NOT NULL, slot INTEGER NOT NULL,
+                        name TEXT NOT NULL, x1 INTEGER, y1 INTEGER, z1 INTEGER,
+                        x2 INTEGER, y2 INTEGER, z2 INTEGER,
+                        PRIMARY KEY(hash, path, slot, name)
+                    )
+                    """);
+            st.execute("CREATE INDEX IF NOT EXISTS structure_dimension ON structure_starts(dim)");
+            st.execute("""
                     CREATE TABLE IF NOT EXISTS snapshots (
                         id              INTEGER PRIMARY KEY AUTOINCREMENT,
                         uuid            TEXT NOT NULL UNIQUE,

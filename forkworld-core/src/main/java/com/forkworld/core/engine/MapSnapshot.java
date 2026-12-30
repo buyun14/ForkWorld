@@ -121,6 +121,13 @@ final class MapSnapshot {
         return total;
     }
 
+    boolean matches(String path, int slot, byte[] hash) {
+        Region r = regions.get(path);
+        if (r == null || !r.terrain || !r.present.get(slot)) return false;
+        int from = Region.offset(slot);
+        return Arrays.equals(r.hashes[slot >>> 7], from, from + HASH, hash, 0, HASH);
+    }
+
     void countAll(Map<String, Long> counts) {
         for (var r : regions.values()) counts.merge(r.dimension, (long) r.present.cardinality(), Long::sum);
     }
